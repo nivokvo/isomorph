@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+# Фейковый ~/bin/claude -p --output-format json: ответ по метке в промпте.
+import os, sys, json
+p = sys.stdin.read()
+with open(os.environ["FAKE_LOG"], "a") as f: f.write(json.dumps({"tool": "claude", "chars": len(p), "args": sys.argv[1:]}) + "\n")
+if "[[frame]]" in p:
+    r = {"brief": "Система шлёт письма подчатам.", "functions": [
+        {"id": "f1", "function": "доставить письмо адресату ровно один раз", "question": "как другие доставляют ровно один раз?", "now": "ящик-файл", "conflict": "надёжность против простоты", "places": ["subchat:383 mail_take"]},
+        {"id": "f2", "function": "узнать, что письмо прочитано", "question": "как узнают о прочтении?", "now": "нет", "conflict": "", "places": []}]}
+elif "[[sources]]" in p:
+    r = {"f1": [
+        {"title": "GOOD Book of delivery", "kind": "book", "chapter": "ch 3", "mechanism": "ack after commit", "search": "good delivery", "url": ""},
+        {"title": "Bad source", "kind": "paper", "chapter": "", "mechanism": "nothing", "search": "bad", "url": ""},
+        {"title": "GOOD ALREADY Mailbox", "kind": "practice", "chapter": "", "mechanism": "mailbox", "search": "mailbox", "url": ""},
+        {"title": "GOOD Paper A", "kind": "paper", "chapter": "", "mechanism": "idempotent receiver", "search": "paper a", "url": "https://ex.com/a.pdf"},
+        {"title": "GOOD Paper B", "kind": "paper", "chapter": "", "mechanism": "dedup ids", "search": "paper b", "url": ""},
+        {"title": "GOOD Nature ants", "kind": "nature", "chapter": "", "mechanism": "FAR pheromone reinforcement", "search": "ants", "url": ""}],
+        "f2": [{"title": "GOOD Read receipts", "kind": "practice", "chapter": "", "mechanism": "receipt", "search": "receipt", "url": "https://ex.com/r"}]}
+elif "[[decide]]" in p:
+    import re
+    qs = re.findall(r"^\d+\. (.*)$", p.split("Ответ только JSON-массив", 1)[1], re.M)
+    r = [0.9 if ("ALREADY" in q if "уже есть" in q else "GOOD" in q) else 0.1 for q in qs]
+elif "[[extract]]" in p:
+    r = "### Находка\n- Источник: GOOD Book\n- Вердикт: взять"
+else:
+    r = "?"
+out = r if isinstance(r, str) else json.dumps(r, ensure_ascii=False)
+print(json.dumps({"result": ("```json\n" + out + "\n```") if not isinstance(r, str) else out, "total_cost_usd": 0.01,
+                  "usage": {"input_tokens": len(p)//4, "output_tokens": 50, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}}))

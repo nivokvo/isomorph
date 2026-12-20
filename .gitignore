@@ -4,3 +4,7 @@ out/
 __pycache__/
 *.env
 keys*
+data/cache/
+*.pyc
+.env
+keys.env
