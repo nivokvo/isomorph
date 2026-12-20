@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+# Фейковый HTTP для открытых API (ISOMORPH_HTTP): argv = URL [-H заголовок]. По умолчанию пустые ответы;
+# FAKE_HTTP_PAPERS=1 — статьи и книги; FAKE_HTTP_FAIL=подстрока URL — ошибка (код 1).
+import json, os, sys, urllib.parse
+url = sys.argv[1]; hdr = sys.argv[3] if len(sys.argv) > 3 else ""
+with open(os.environ["FAKE_LOG"], "a") as f: f.write(json.dumps({"tool": "http", "url": url, "ua": hdr}) + "\n")
+if os.environ.get("FAKE_HTTP_FAIL") and os.environ["FAKE_HTTP_FAIL"] in url: sys.exit(1)
+on = bool(os.environ.get("FAKE_HTTP_PAPERS"))
+q = urllib.parse.unquote_plus(url)
+body = "GOOD mechanism explained here: ack only after the receiver commits. " * 3
+filler = "\n".join(f"filler line {i} about unrelated history and trivia. " * 8 for i in range(25))
+if "api.openalex.org" in url:
+    res = []
+    if on and "search=" in url and "Book of delivery" not in q and "Paper B" not in q:
+        res = [{"id": "W1", "doi": "https://doi.org/10.1/oa", "title": "GOOD OpenAlex mechanism paper", "publication_year": 2001, "cited_by_count": 50,
+                "open_access": {"is_oa": True, "oa_url": "https://oa.example/oa.pdf"}, "authorships": [{"author": {"display_name": "A. Author"}}],
+                "abstract_inverted_index": {"GOOD": [0], "abstract:": [1], "ack": [2], "after": [3], "commit": [4]}}]
+        if "primary_topic.domain.id" in url:  # дальние области (биология, медицина, общество)
+            res = [{"id": "W2", "doi": "https://doi.org/10.1/far", "title": "GOOD Far biology paper", "publication_year": 1999, "cited_by_count": 900,
+                    "open_access": {"is_oa": False}, "authorships": [], "abstract_inverted_index": {"GOOD": [0], "FAR": [1], "cells": [2]}}]
+    print(json.dumps({"results": res}))
+elif "europepmc" in url:
+    r = [{"title": "GOOD EuropePMC paper.", "authorString": "M. Medic", "abstractText": "GOOD nurses read back orders", "citedByCount": 300,
+          "pubYear": "2005", "isOpenAccess": "Y", "pmcid": "PMC9", "doi": "10.1/epmc"}] if on else []
+    print(json.dumps({"resultList": {"result": r}}))
+elif "api.semanticscholar.org" in url:
+    d = [{"title": "GOOD S2 paper", "abstract": "long abstract", "tldr": {"text": "GOOD tldr: receiver dedups by id"}, "citationCount": 9, "year": 2010,
+          "openAccessPdf": None, "externalIds": {"DOI": "10.1/s2"}, "authors": [{"name": "B. Writer"}]}] if on and "/search?" in url else []
+    print(json.dumps({"data": d}))
+elif "arxiv.org/api" in url:
+    e = ""
+    if on and "Paper B" in q:
+        e = ('<entry><id>http://arxiv.org/abs/2401.00002v1</id><title>GOOD Paper B</title><summary>GOOD summary</summary>'
+             '<author><name>C. D</name></author><link href="https://arxiv.org/pdf/2401.00002v1" rel="related" type="application/pdf" title="pdf"/></entry>')
+    print(f'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">{e}</feed>')
+elif "api.crossref.org" in url:
+    print(json.dumps({"message": {"items": []}}))
+elif "api.unpaywall.org" in url:
+    if os.environ.get("FAKE_UNPAYWALL_REPO"):  # издатель закрыт (пустой ответ), копия в репозитории (PMC) открыта
+        locs = [{"url_for_pdf": "https://publisher.example/closed.pdf"}, {"url_for_pdf": None, "url": "https://pmc.example/articles/PMC1/"}]
+        print(json.dumps({"best_oa_location": locs[0], "oa_locations": locs}))
+    else:
+        print(json.dumps({"best_oa_location": {"url_for_pdf": "https://unpaywall.example/u.pdf"}}))
+elif "openlibrary.org/works/" in url:  # у работы оглавления нет, оно у издания
+    print(json.dumps({"title": "GOOD Book of delivery"}))
+elif "openlibrary.org/books/" in url:
+    toc = [{"level": 0, "label": "1", "title": "History of the post"}, {"level": 0, "label": "2", "title": "GOOD Receipts and acknowledgements"},
+           {"level": 0, "label": "3", "title": "Stamps"}]
+    print(json.dumps({"table_of_contents": toc} if "OL2M" in url else {}))
+elif "openlibrary.org" in url:
+    d = [{"key": "/works/OL1W", "edition_key": ["OL1M", "OL2M"], "title": "GOOD Book of delivery", "author_name": ["X. Writer"], "ia": ["goodbook"],
+          "ebook_access": "public"}] if on and "Book of delivery" in q else []
+    print(json.dumps({"docs": d}))
+elif "archive.org/download" in url:
+    if os.environ.get("FAKE_HTTP_EMPTY_BOOK"): print("Book of delivery\n" + filler + "\n" + filler)  # полный текст без механизма
+    else: print("GOOD Book of delivery\n" + filler + "\n" + body + "\n" + filler)
+elif "gutendex.com" in url:
+    print(json.dumps({"results": []}))
+else:
+    sys.exit(1)

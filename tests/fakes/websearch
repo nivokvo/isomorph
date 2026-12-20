@@ -8,7 +8,11 @@ if "--fetch" in a:
     if url.endswith(".pdf"):
         print(f"# {url}\nне текст (application/pdf); скачай curl и читай сам"); sys.exit(0)
     print(f"# Title\n{url} (curl)")
+    if "pmc.example" in url: print("S2 paper (repository copy)")
     for i in range(30):
         print(("GOOD mechanism explained here: ack only after the receiver commits. " if i in (7, 21) else f"filler line {i} about unrelated history and trivia. ") * 8)
 else:
-    print(json.dumps([{"query": a[-1], "results": [{"title": "A", "url": "https://ex.com/a"}, {"title": "B", "url": "https://ex.com/b"}]}]))
+    res = [{"title": "A", "url": "https://ex.com/a"}, {"title": "B", "url": "https://ex.com/b"}]
+    if os.environ.get("FAKE_WS_SHADOW"):  # теневая библиотека в выдаче: isomorph не должен её читать
+        res.insert(0, {"title": "S", "url": "https://libgen.li/get/book.pdf"})
+    print(json.dumps([{"query": a[-1], "results": res}]))

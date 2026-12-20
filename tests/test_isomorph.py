@@ -1,5 +1,5 @@
 """Тесты isomorph на фейковых decide/claude/websearch (tests/fakes). Запуск: python3 -m unittest discover -s tests"""
-import json, os, shutil, subprocess, sys, tempfile, time, unittest
+import urllib.parse, json, os, shutil, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -15,11 +15,14 @@ class Base(unittest.TestCase):
         self.env = dict(os.environ, ISOMORPH_DECIDE=str(FAKES / "decide"), ISOMORPH_CLAUDE=str(FAKES / "claude"),
                         ISOMORPH_WEBSEARCH=str(FAKES / "websearch"), ISOMORPH_CACHE=str(self.tmp / "cache"),
                         ISOMORPH_CATALOG=str(self.tmp / "catalog.jsonl"), FAKE_LOG=str(self.log),
-                        ISOMORPH_CURL=str(FAKES / "curl"), FAKE_PDF=str(self.make_pdf()))
+                        ISOMORPH_CURL=str(FAKES / "curl"), FAKE_PDF=str(self.make_pdf()),
+                        ISOMORPH_HTTP=str(FAKES / "http"))
+        self.env.pop("ISOMORPH_EMAIL", None)
 
     def make_pdf(self):
         """Минимальный PDF: 30 строк, строки 7 и 21 с GOOD."""
         lines = [("GOOD mechanism: ack only after the receiver commits." if i in (7, 21) else f"filler line {i} about unrelated history.") for i in range(30)]
+        lines[0] = "S2 paper title. " + lines[0]  # название в начале: unpaywall/title-pdf засчитываются только с ним
         lines = [l + " " + l + " " + l for l in lines]
         ops = "BT /F1 8 Tf 20 800 Td 10 TL " + " ".join(f"({l}) Tj T*" for l in lines) + " ET"
         objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -36,6 +39,7 @@ class Base(unittest.TestCase):
     def run_cli(self, *args, ok=True):
         if args and args[0] == "run":  # окно токенов в тестах снято; тест окна задаёт его своим --set (последний выигрывает)
             args = (*args, "--set", "decide_tpm=100000000") if "decide_tpm=10" not in args else args
+            args = (*args, "--set", "api_pause_x=0")
         r = subprocess.run([sys.executable, str(CLI), *args], env=self.env, capture_output=True, text=True, timeout=120)
         if ok:
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -207,6 +211,150 @@ class TestLocate(Base):
         cost2 = json.loads((self.out("t2") / "cost.json").read_text())
         self.assertEqual(cost2["claude_calls"], 0)
         self.assertGreater(cost2["cache_hits"], 0)
+
+
+class TestFunnel(Base):
+    """Воронка 20.12: статьи из открытых API идут в triage, locate идёт по цепочке открытых источников."""
+    def test_papers_join_triage_with_abstract(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", FAKE_DUMP_Q=str(self.tmp / "q.txt"), ISOMORPH_EMAIL="bot@example.org")
+        self.run_cli("run", "почта", "--set", "papers.s2=4", "--out", str(self.out()), "--until", "triage")
+        tri = json.loads((self.out() / "triage.json").read_text())
+        oa = [c for c in tri if c.get("origin") == "openalex" and c["fid"] == "f1"]
+        self.assertTrue(oa, "OpenAlex даёт кандидатов")
+        self.assertIn("GOOD abstract: ack after commit", oa[0]["mechanism"], "аннотация собрана из abstract_inverted_index")
+        self.assertEqual(oa[0]["oa_url"], "https://oa.example/oa.pdf")
+        self.assertTrue(any(c.get("origin") == "s2" and "tldr" in c["mechanism"] for c in tri), "Semantic Scholar: TLDR в карточке")
+        self.assertIn("GOOD tldr", (self.tmp / "q.txt").read_text(), "аннотация доходит до вопроса decide")
+        http = self.calls("http")
+        self.assertTrue(http and all("bot@example.org" in h["ua"] for h in http), "User-Agent с ISOMORPH_EMAIL")
+
+    def test_locate_chain_order_and_text_kind(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+                     "--set", "top_per_function=9", "--set", "full_min_chars=1000")
+        loc = {c["title"]: c for c in json.loads((self.out() / "locate.json").read_text())}
+        oa = loc["GOOD OpenAlex mechanism paper (A. Author)"]
+        self.assertEqual((oa["text_from"], oa["text_kind"]), ("oa", "full"))
+        self.assertEqual((loc["GOOD Paper B"]["text_from"], loc["GOOD Paper B"]["text_kind"]), ("arxiv", "full"))
+        bk = loc["GOOD Book of delivery"]
+        self.assertEqual((bk["text_from"], bk["text_kind"]), ("ia", "full"))
+        self.assertTrue(bk["excerpts"])
+        ws = [c["args"] for c in self.calls("websearch") if "--fetch" not in c["args"]]
+        self.assertFalse(any("Book of delivery" in a[-1] or "paper b" in a[-1] for a in ws), "полный текст найден: общий поиск не нужен")
+        self.assertEqual(loc["GOOD Nature ants"]["text_from"], "web")
+        self.assertIn(loc["GOOD Nature ants"]["text_kind"], ("chapter", "full"))
+        self.assertFalse([h for h in self.calls("http") if "unpaywall" in h["url"]], "Unpaywall только с ISOMORPH_EMAIL")
+
+    def test_shadow_libraries_are_never_read(self):
+        self.env.update(FAKE_WS_SHADOW="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "locate")
+        seen = [json.dumps(c) for c in self.calls("websearch") if "--fetch" in c["args"]] + [json.dumps(c) for c in self.calls("curl")]
+        self.assertFalse([x for x in seen if "libgen" in x], "пиратские источники не читаем")
+        self.assertNotIn("libgen", (self.out() / "locate.json").read_text())
+
+    def test_full_text_without_mechanism_falls_back_to_web(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", FAKE_HTTP_EMPTY_BOOK="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+                     "--set", "top_per_function=9", "--set", "full_min_chars=1000")
+        bk = {c["title"]: c for c in json.loads((self.out() / "locate.json").read_text())}["GOOD Book of delivery"]
+        self.assertTrue(bk["excerpts"], "в полном тексте механизма нет: берём отрывки из общего поиска")
+        self.assertEqual(bk["text_from"], "web")
+        self.assertEqual(bk["tried"][-1][0], "ia")
+
+    def test_api_failure_does_not_stop_run(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", FAKE_HTTP_FAIL="api.openalex.org")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "locate", "--set", "backoff_s=0.01")
+        cost = json.loads((self.out() / "cost.json").read_text())
+        self.assertGreater(cost["api_errors"], 0)
+        self.assertTrue(json.loads((self.out() / "locate.json").read_text()))
+
+    def test_unpaywall_with_email(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", ISOMORPH_EMAIL="bot@example.org")
+        self.run_cli("run", "почта", "--set", "papers.s2=4", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+                     "--set", "top_per_function=9", "--set", "full_min_chars=1000")
+        loc = {c["title"]: c for c in json.loads((self.out() / "locate.json").read_text())}
+        s2 = loc["GOOD S2 paper (B. Writer)"]
+        self.assertEqual(s2["text_from"], "unpaywall", "нет openAccessPdf и arXiv: DOI → Unpaywall")
+        self.assertTrue(any("email=bot%40example.org" in h["url"] or "email=bot@example.org" in h["url"]
+                            for h in self.calls("http") if "unpaywall" in h["url"]))
+
+    def test_unpaywall_repository_copy_when_publisher_closed(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", ISOMORPH_EMAIL="bot@example.org", FAKE_UNPAYWALL_REPO="1")
+        self.run_cli("run", "почта", "--set", "papers.s2=4", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+                     "--set", "top_per_function=9", "--set", "full_min_chars=1000")
+        s2 = {c["title"]: c for c in json.loads((self.out() / "locate.json").read_text())}["GOOD S2 paper (B. Writer)"]
+        self.assertEqual((s2["text_from"], s2["text_kind"], s2["text_url"]), ("unpaywall", "full", "https://pmc.example/articles/PMC1/"))
+
+    def test_paper_search_asks_for_cited_works(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage", "--set", "papers_min_cited=150")
+        urls = [urllib.parse.unquote(h["url"]) for h in self.calls("http") if "api.openalex.org" in h["url"] and "search=" in h["url"]]
+        self.assertTrue(urls)
+        self.assertTrue(all("cited_by_count:>150" in u for u in urls), "поиск статей по функции: только цитируемые (классика, не свежие препринты)")
+
+    def test_book_toc_picks_chapter_before_text(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+                     "--set", "top_per_function=9", "--set", "full_min_chars=1000")
+        bk = {c["title"]: c for c in json.loads((self.out() / "locate.json").read_text())}["GOOD Book of delivery"]
+        self.assertEqual(bk["toc"], ["1 History of the post", "2 GOOD Receipts and acknowledgements", "3 Stamps"], "оглавление издания, если у работы нет")
+        self.assertEqual(bk["chapter"], "2 GOOD Receipts and acknowledgements", "decide выбрал главу по оглавлению")
+        urls = [h["url"] for h in self.calls("http")]
+        first_text = next(i for i, u in enumerate(urls) if "archive.org/download" in u)
+        self.assertLess(max(i for i, u in enumerate(urls) if "openlibrary.org/books/" in u), first_text, "глава выбрана до поиска текста")
+
+    def test_wide_paper_layer(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "sources")
+        cards = json.loads((self.out() / "cards.json").read_text())
+        titles = {c["title"].split(" (")[0]: c for c in cards}
+        self.assertIn("GOOD Far biology paper", titles, "OpenAlex: отдельный запрос по дальним областям")
+        self.assertEqual(titles["GOOD EuropePMC paper"]["origin"], "europepmc")
+        self.assertEqual(titles["GOOD EuropePMC paper"]["oa_url"], "https://europepmc.org/articles/PMC9")
+        urls = [urllib.parse.unquote(h["url"]) for h in self.calls("http") if "api.openalex.org" in h["url"] and "search=" in h["url"]]
+        self.assertTrue(all("per-page=200" in u for u in urls), "верх воронки широкий: 200 на запрос")
+        self.assertEqual(len({(c["fid"], c["title"]) for c in cards}), len(cards), "дедуп по названию внутри функции")
+
+    def test_paper_slot(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        for slots in (0, 1):
+            out = self.out(f"ps{slots}")
+            self.run_cli("run", "почта", "--out", str(out), "--until", "triage", "--set", "top_per_function=1", "--set", "far_slots=0",
+                         "--set", "creative_slots=0", "--set", f"paper_slots={slots}", "--set", "thresholds.already_max=1")
+            kept = [c for c in json.loads((out / "triage.json").read_text()) if c.get("keep")]
+            n = sum(c.get("kind") == "paper" and c.get("origin") in ("openalex", "s2", "arxiv", "europepmc") for c in kept)
+            self.assertEqual(n >= 1, bool(slots), f"paper_slots={slots}: статей в отборе {n}")
+
+    def test_wide_triage_prefilter_and_batches(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage", "--set", "triage_full_max=3", "--set", "decide_batch=7")
+        tri = json.loads((self.out() / "triage.json").read_text())
+        nq = [c["nq"] for c in self.calls("decide")]
+        self.assertTrue(nq and max(nq) <= 7, f"пачки decide не больше decide_batch: {nq}")
+        self.assertTrue(all(c["chars"] <= 2 * 0.9 * 100000000 for c in self.calls("decide")))
+        for fid in {c["fid"] for c in tri}:
+            full = [c for c in tri if c["fid"] == fid and "p_reliable" in c and not c.get("control")]
+            self.assertLessEqual(len(full), 3, "4 вопроса только для лучших по предотбору")
+            self.assertTrue(all("p_pre" in c for c in tri if c["fid"] == fid and not c.get("control")))
+
+    def test_creative_slot(self):
+        self.env["FAKE_CREATIVE"] = "1"
+        for slots, expect in ((0, False), (1, True)):
+            out = self.out(f"cr{slots}")
+            self.run_cli("run", "почта", "--out", str(out), "--until", "triage", "--set", "top_per_function=3",
+                         "--set", f"creative_slots={slots}")
+            tri = json.loads((out / "triage.json").read_text())
+            kept = {c["title"] for c in tri if c["keep"] and c["fid"] == "f1"}
+            self.assertEqual("GOOD Go board game: ko rule" in kept, expect, (slots, kept))
+            go = [c for c in tri if c["title"].startswith("GOOD Go")][0]
+            self.assertGreater(go["p_real"], 0.5, "вопрос «механизм реален и переносим?» задан")
+
+    def test_from_locate_reuses_saved_stages(self):
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage")
+        n = len(self.calls("claude"))
+        self.run_cli("run", "почта", "--out", str(self.out()), "--from", "locate", "--until", "locate")
+        self.assertEqual(len(self.calls("claude")), n, "--from locate: frame/sources/triage не повторяются")
+        self.assertTrue(json.loads((self.out() / "locate.json").read_text()))
 
 
 if __name__ == "__main__":

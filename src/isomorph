@@ -11,8 +11,12 @@
 Итог: out/<прогон>/findings.md, cost.json (вызовы, токены, $, минуты, во сколько раз сократили чтение). Всё кэшируется (data/cache): повтор бесплатный.
 Фильтр (triage/locate): ISOMORPH_DECIDE=команда в стиле decide, иначе GEMINI_API_KEY (Gemini decision-2 напрямую, бесплатно на Free),
 иначе Claude (triage_model, по умолчанию haiku). Claude: ISOMORPH_CLAUDE или `claude` из PATH. Поиск: ISOMORPH_WEBSEARCH или `websearch`.
-Кэш ISOMORPH_CACHE (data/cache), каталог ISOMORPH_CATALOG (data/catalog.jsonl)."""
-import argparse, copy, datetime, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
+Кэш ISOMORPH_CACHE (data/cache), каталог ISOMORPH_CATALOG (data/catalog.jsonl).
+Открытые API (статьи и книги): OpenAlex, Semantic Scholar, arXiv, Crossref, Unpaywall, Open Library, Internet Archive, Gutendex.
+ISOMORPH_EMAIL — адрес в User-Agent и mailto (вежливый пул API); без него Unpaywall пропускается. OPENALEX_API_KEY — свой дневной бюджет OpenAlex.
+  --from ЭТАП  продолжить прогон из --out: этапы до него читаются из сохранённых JSON (например, перечитать locate без Claude)."""
+import argparse, copy, ssl, datetime, hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -25,6 +29,11 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 CACHE = Path(os.environ.get("ISOMORPH_CACHE") or ROOT / "data" / "cache")
 CATALOG = Path(os.environ.get("ISOMORPH_CATALOG") or ROOT / "data" / "catalog.jsonl")
 STAGES = ["frame", "sources", "triage", "locate", "extract"]
+EMAIL = os.environ.get("ISOMORPH_EMAIL", "")
+HTTP = os.environ.get("ISOMORPH_HTTP", "")  # команда вместо urllib (тесты): argv = URL -H 'User-Agent: …', тело в stdout
+UA = "isomorph/0.2 (analogy research tool" + (f"; mailto:{EMAIL})" if EMAIL else ")")
+# Паузы между запросами к одному хосту, с: arXiv просит 3 с, S2 без ключа ≈1 rps, остальные терпят чаще.
+PAUSE = {"export.arxiv.org": 3.0, "api.semanticscholar.org": 1.1, "openlibrary.org": 0.5, "archive.org": 0.5, "gutendex.com": 0.5}
 
 DEFAULTS = {
     "claude_model": "sonnet",
@@ -50,6 +59,21 @@ DEFAULTS = {
     "max_decide_calls": 300,        # Free: 10k запросов в сутки на проект; предохранитель на прогон
     "backoff_s": 4, "retries": 6,
     "parallel": 3,
+    # кандидатов-статей на один запрос из каждого API (в ту же triage). Верх воронки широкий: decide почти бесплатен, узкое место — чтение.
+    # openalex_far: тот же запрос только в дальних областях OpenAlex (Life / Social / Health Sciences). S2 без ключа отвечает 429: выключен.
+    "papers": {"openalex": 200, "openalex_far": 200, "europepmc": 100, "arxiv": 30, "s2": 0},
+    "paper_queries": 6,             # формулировок механизма на функцию (query_en + queries_en из frame)
+    "paper_slots": 1,               # из top_per_function столько мест держим за статьями из API (OpenAlex/Europe PMC/arXiv/S2), если прошли пороги
+    "triage_full_max": 60,          # больше кандидатов на функцию: сначала 1 вопрос «переносим?» всем, 4 вопроса только лучшим
+    "decide_batch": 900,            # вопросов в одном запросе decide (Gemini decision-2: до 1000)
+    "papers_min_cited": 100,
+    "toc_editions": 10,             # Open Library: у скольких изданий искать оглавление, если у работы его нет
+    "toc_max": 80,                  # строк оглавления в decide        # OpenAlex по функции: только цитируемые работы (без порога идут свежие препринты из той же области, triage их режет)
+    "creative_per_function": 3,     # Sonnet: источники из художественной литературы, мифов, игр, спорта, искусства, ремёсел (механизм, не сюжет)
+    "creative_slots": 1,            # из top_per_function одно место под творческий источник (p_real >= 0.5), если прошёл пороги
+    "full_min_chars": 8000,         # текст из открытого источника короче — не полный, идём дальше по цепочке
+    "api_timeout_s": 25,
+    "api_pause_x": 1.0,             # множитель пауз PAUSE между запросами к хосту (тесты: 0)
 }
 
 # Посторонние карточки в каждой пачке triage: «перенос» у них обязан быть низким, иначе фильтр врёт.
@@ -84,7 +108,8 @@ class Stats:
     def __init__(s):
         s.lock = threading.Lock()
         s.d = dict(decide_backend="", decide_calls=0, decide_retries=0, decide_questions=0, decide_tokens_est=0, claude_calls=0, claude_in_tokens=0,
-                   claude_out_tokens=0, claude_usd=0.0, websearch_calls=0, fetch_calls=0, fetched_chars=0, kept_chars=0, cache_hits=0)
+                   claude_out_tokens=0, claude_usd=0.0, websearch_calls=0, fetch_calls=0, fetched_chars=0, kept_chars=0, cache_hits=0,
+                   api_calls=0, api_errors=0)
 
     def add(s, **kw):
         with s.lock:
@@ -101,6 +126,7 @@ def cached(kind, key, fn):
         ST.add(cache_hits=1)
         return json.loads(p.read_text())
     v = fn()
+    if v is None: return None  # неудача (сеть, API) не кэшируется
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp%d" % threading.get_ident())
     tmp.write_text(json.dumps(v, ensure_ascii=False))
@@ -141,7 +167,7 @@ def decide(questions, context):
     def call():
         if ST.d["decide_calls"] >= CFG["max_decide_calls"]:
             raise SystemExit(f"isomorph: предохранитель max_decide_calls={CFG['max_decide_calls']} (Free: 10k запросов/сутки)")
-        est = (len(context) + sum(len(q) for q in qs)) // 3 + 50
+        est = (len(context) + sum(len(q) for q in qs)) // 2 + 50  # кириллица: ≈2 знака на токен
         if BACKEND == "claude":
             ST.add(decide_calls=1, decide_questions=len(qs))
             return decide_llm(qs, context)
@@ -236,6 +262,229 @@ def websearch(args):
     return cached("websearch", args, call)
 
 
+# ---------- открытые API: статьи и книги ----------
+_last, _plock = {}, threading.Lock()
+
+
+SSL = ssl.create_default_context()
+if not os.path.exists(ssl.get_default_verify_paths().cafile or "") and os.path.exists("/etc/ssl/cert.pem"):
+    SSL.load_verify_locations("/etc/ssl/cert.pem")  # python.org-сборка на macOS без своих корневых сертификатов
+
+
+def api(url, cap=None):
+    """GET к открытому API: кэш, пауза на хост, User-Agent с ISOMORPH_EMAIL, повтор на 429/5xx. Неудача → None, прогон идёт дальше."""
+    def call():
+        host = urllib.parse.urlsplit(url).hostname or ""
+        for i in range(3):
+            with _plock:
+                t = max(time.time(), _last.get(host, 0) + PAUSE.get(host, 0.2) * CFG["api_pause_x"]); _last[host] = t
+            time.sleep(max(0, t - time.time()))
+            ST.add(api_calls=1)
+            try:
+                if HTTP:
+                    r = subprocess.run([HTTP, url, "-H", "User-Agent: " + UA], capture_output=True, text=True, timeout=CFG["api_timeout_s"] + 5)
+                    if r.returncode == 0: return r.stdout[:cap or None]
+                    break
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=CFG["api_timeout_s"], context=SSL) as r:
+                    return r.read(cap or -1).decode("utf-8", "replace")
+            except urllib.error.HTTPError as e:
+                if e.code not in (429, 500, 502, 503, 504): break
+                time.sleep(min(30, CFG["backoff_s"] * 2 ** i))
+            except Exception:
+                break  # таймаут, DNS, обрыв: источник пропускаем
+        ST.add(api_errors=1)
+        return None
+    return cached("api", url, call)
+
+
+def ajson(url):
+    t = api(url)
+    try: return json.loads(t) if t else {}
+    except ValueError: return {}
+
+
+def q_url(base, **params):
+    if "openalex.org" in base:
+        if EMAIL: params["mailto"] = EMAIL
+        if os.environ.get("OPENALEX_API_KEY"): params["api_key"] = os.environ["OPENALEX_API_KEY"]
+    if "crossref.org" in base and EMAIL: params["mailto"] = EMAIL
+    return base + "?" + urllib.parse.urlencode(params)
+
+
+def norm_title(t):
+    return re.sub(r"\s+", " ", re.sub(r"[^\w ]", " ", re.sub(r"\(.*?\)", "", str(t or "")).lower())).strip()
+
+
+def same_title(card_title, found):
+    """Найденное название покрыто названием карточки (карточка может нести подзаголовок, автора, издание)."""
+    a, b = set(norm_title(card_title).split()), set(norm_title(found).split())
+    if not a or not b: return False
+    k = len(a & b)
+    return k / len(b) >= 0.75 and k / len(a) >= 0.75  # скобки из карточки сняты до сравнения: «Three Easy Pieces» ≠ OSTEP
+
+
+def oa_abstract(inv):
+    if not inv: return ""
+    pos = sorted((i, w) for w, ii in inv.items() for i in ii)
+    return " ".join(w for _, w in pos)
+
+
+OA_SELECT = "id,doi,title,publication_year,cited_by_count,open_access,abstract_inverted_index,authorships"
+S2_FIELDS = "title,abstract,tldr,openAccessPdf,citationCount,externalIds,year,authors"
+
+
+def paper_card(fid, origin, title, author, abstract, tldr="", oa_url="", doi="", arxiv="", cited=None, year=None):
+    mech = one_line(tldr or abstract, 400)
+    if cited is not None: mech += f" (цитирований {cited}{', ' + str(year) if year else ''})"
+    return {"fid": fid, "origin": origin, "title": title + (f" ({author})" if author else ""), "kind": "paper", "chapter": "",
+            "mechanism": mech, "abstract": one_line(abstract or tldr, 3000), "oa_url": oa_url or "", "doi": (doi or "").replace("https://doi.org/", ""),
+            "arxiv": arxiv or "", "search": title, "url": ""}
+
+
+def openalex_works(query, n, by_title=False, far=False):
+    # by_title: поиск конкретной работы по названию (без has_abstract: у части издательств OpenAlex аннотаций не хранит)
+    # far: только дальние от программирования области OpenAlex: 1 Life Sciences, 2 Social Sciences, 4 Health Sciences
+    flt = "title.search:" + re.sub(r"[,:|!]", " ", query) if by_title else f"has_abstract:true,cited_by_count:>{CFG['papers_min_cited']}"
+    if far: flt += ",primary_topic.domain.id:1|2|4"
+    d = ajson(q_url("https://api.openalex.org/works", **({} if by_title else {"search": query}), **{"per-page": n, "select": OA_SELECT, "filter": flt}))
+    return d.get("results") or []
+
+
+def arxiv_entries(search_query, n):
+    t = api(q_url("https://export.arxiv.org/api/query", search_query=search_query, max_results=n))
+    if not t: return []
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    try: root = ET.fromstring(t)
+    except ET.ParseError: return []
+    out = []
+    for e in root.findall("a:entry", ns):
+        pdf = next((l.get("href") for l in e.findall("a:link", ns) if l.get("title") == "pdf"), "")
+        out.append({"title": one_line(e.findtext("a:title", "", ns)), "summary": one_line(e.findtext("a:summary", "", ns), 3000),
+                    "author": e.findtext("a:author/a:name", "", ns), "pdf": pdf, "id": e.findtext("a:id", "", ns)})
+    return out
+
+
+def paper_cards(f):
+    """Статьи-кандидаты на функцию по нескольким формулировкам механизма: OpenAlex (все области и отдельно дальние),
+    Europe PMC (медицина, биология; аннотации, PMC), arXiv, Semantic Scholar (по умолчанию выключен: 429 без ключа)."""
+    qs = list(dict.fromkeys(x for x in [f.get("query_en"), *(f.get("queries_en") or [])] if isinstance(x, str) and x.strip()))
+    out = []
+    for q in (qs or [f["function"]])[:CFG["paper_queries"]]:
+        out += _paper_cards_q(f, q)
+    return out
+
+
+def _paper_cards_q(f, q):
+    n, out = CFG["papers"], []
+    for origin, far in (("openalex", False), ("openalex_far", True)):
+        for w in openalex_works(q, n[origin], far=far) if n.get(origin) else []:
+            au = ((w.get("authorships") or [{}])[0].get("author") or {}).get("display_name", "")
+            out.append(paper_card(f["id"], "openalex", w.get("title") or "?", au, oa_abstract(w.get("abstract_inverted_index")),
+                                  oa_url=(w.get("open_access") or {}).get("oa_url"), doi=w.get("doi"), cited=w.get("cited_by_count"), year=w.get("publication_year")))
+    if n.get("europepmc"):
+        d = ajson(q_url("https://www.ebi.ac.uk/europepmc/webservices/rest/search", query=f"({q}) AND HAS_ABSTRACT:y AND CITED:[{CFG['papers_min_cited']} TO *]",
+                        format="json", resultType="core", pageSize=n["europepmc"], sort="CITED desc"))
+        for r in (d.get("resultList") or {}).get("result") or []:
+            pmc = r.get("pmcid") if r.get("isOpenAccess") == "Y" else ""
+            out.append(paper_card(f["id"], "europepmc", (r.get("title") or "?").rstrip("."), (r.get("authorString") or "").split(",")[0],
+                                  r.get("abstractText") or "", oa_url=f"https://europepmc.org/articles/{pmc}" if pmc else "", doi=r.get("doi"),
+                                  cited=r.get("citedByCount"), year=r.get("pubYear")))
+    if n.get("s2"):
+        d = ajson(q_url("https://api.semanticscholar.org/graph/v1/paper/search", query=q, limit=3 * n["s2"], fields=S2_FIELDS)).get("data") or []
+        for w in sorted([w for w in d if w.get("abstract") or w.get("tldr")], key=lambda w: -(w.get("citationCount") or 0))[:n["s2"]]:
+            ids = w.get("externalIds") or {}
+            out.append(paper_card(f["id"], "s2", w.get("title") or "?", ((w.get("authors") or [{}])[0]).get("name", ""), w.get("abstract") or "",
+                                  tldr=(w.get("tldr") or {}).get("text", ""), oa_url=(w.get("openAccessPdf") or {}).get("url"),
+                                  doi=ids.get("DOI"), arxiv=ids.get("ArXiv"), cited=w.get("citationCount"), year=w.get("year")))
+    if n.get("arxiv"):
+        words_q = " AND ".join(f"all:{w}" for w in re.findall(r"[A-Za-z]{4,}", q)[:5])
+        for e in arxiv_entries(words_q, n["arxiv"]) if words_q else []:
+            out.append(paper_card(f["id"], "arxiv", e["title"], e["author"], e["summary"], oa_url=e["pdf"]))
+    return out
+
+
+def title_meta(c):
+    """Метаданные карточки по точному названию: OpenAlex → Semantic Scholar. Заполняет doi, oa_url, abstract, arxiv (только при совпадении названия)."""
+    if c.get("_meta"): return
+    c["_meta"] = True
+    t = re.sub(r"\(.*?\)", "", c["title"]).strip()
+    for w in openalex_works(t, 5, by_title=True):
+        if same_title(t, w.get("title")):
+            c["doi"] = c.get("doi") or (w.get("doi") or "").replace("https://doi.org/", "")
+            c["oa_url"] = c.get("oa_url") or (w.get("open_access") or {}).get("oa_url") or ""
+            c["abstract"] = c.get("abstract") or one_line(oa_abstract(w.get("abstract_inverted_index")), 3000)
+            break
+    if not c.get("oa_url"):
+        d = ajson(q_url("https://api.semanticscholar.org/graph/v1/paper/search/match", query=t, fields=S2_FIELDS)).get("data") or []
+        for w in d[:1]:
+            if same_title(t, w.get("title")):
+                ids = w.get("externalIds") or {}
+                c["doi"] = c.get("doi") or ids.get("DOI") or ""
+                c["arxiv"] = c.get("arxiv") or ids.get("ArXiv") or ""
+                c["oa_url"] = (w.get("openAccessPdf") or {}).get("url") or ""
+                c["abstract"] = c.get("abstract") or one_line((w.get("tldr") or {}).get("text") or w.get("abstract") or "", 3000)
+
+
+def chain_links(c):
+    """Цепочка открытых источников полного текста по порядку; ссылки считаются лениво (API зовём, только пока текста нет)."""
+    t = re.sub(r"\(.*?\)", "", c["title"]).strip()
+    if c.get("oa_url"): yield "oa", c["oa_url"]
+    title_meta(c)
+    if c.get("oa_url"): yield "oa", c["oa_url"]
+    if c.get("arxiv"): yield "arxiv", f"https://arxiv.org/pdf/{c['arxiv']}"
+    for e in arxiv_entries(f'ti:"{t}"', 2):
+        if same_title(t, e["title"]) and e["pdf"]: yield "arxiv", e["pdf"]; break
+    if EMAIL:
+        if not c.get("doi") and c.get("kind") in ("paper", "book", "system", ""):
+            d = ajson(q_url("https://api.crossref.org/works", **{"query.bibliographic": t, "rows": 2, "select": "DOI,title"}))
+            for it in (d.get("message") or {}).get("items") or []:
+                if same_title(t, (it.get("title") or [""])[0]): c["doi"] = it["DOI"]; break
+        if c.get("doi"):
+            u = ajson(f"https://api.unpaywall.org/v2/{urllib.parse.quote(c['doi'])}?email={urllib.parse.quote(EMAIL)}")
+            # все открытые места, не только best: PDF издателя часто закрыт для curl, копия в репозитории (PMC, сайт автора) открыта
+            for b in [u.get("best_oa_location") or {}] + (u.get("oa_locations") or []):
+                for x in (b.get("url_for_pdf"), b.get("url")):
+                    if x: yield "unpaywall", x
+    if c.get("kind") == "book":
+        d = ajson(q_url("https://openlibrary.org/search.json", title=t, limit=3, fields="title,author_name,ia,ebook_access"))
+        for b in d.get("docs") or []:
+            if same_title(t, b.get("title")) and b.get("ebook_access") == "public" and b.get("ia"):
+                ia = b["ia"][0]; yield "ia", f"https://archive.org/download/{ia}/{ia}_djvu.txt"; break
+        for b in ajson(q_url("https://gutendex.com/books", search=t)).get("results") or []:
+            fm = b.get("formats") or {}
+            u = next((v for k, v in fm.items() if k.startswith("text/plain")), "")
+            if same_title(t, b.get("title")) and u: yield "gutenberg", u; break
+
+
+def title_in(text, title):
+    w = [x for x in norm_title(title).split() if len(x) >= 4]
+    head = text[:6000].lower()
+    return bool(w) and sum(x in head for x in w) / len(w) >= 0.6
+
+
+# Теневые библиотеки и зеркала пиратских копий: не читаем, даже если поиск их выдал.
+SHADOW = re.compile(r"(^|\.)(libgen|library\.lol|annas-archive|sci-hub|z-lib|zlibrary|1lib|b-ok|singlelogin|pdfdrive|dokumen\.pub|"
+                    r"vdoc\.pub|epdf\.pub|ebin\.pub|pdfcoffee|ebookee|oceanofpdf|freebookcentre|pdfroom|vk\.com/doc)", re.I)
+
+
+def legal(u):
+    return not SHADOW.search(urllib.parse.urlsplit(u).netloc + urllib.parse.urlsplit(u).path[:4])
+
+
+def read_url(u):
+    """Текст по адресу: PDF через curl+pdftotext, .txt из API, страница через websearch --fetch."""
+    if re.search(r"(\.pdf$|/pdf/|\.pdf\?|download=1)", u, re.I):
+        return pdf_text(u)
+    if u.endswith(".txt") or "gutenberg" in u:
+        return api(u, CFG["pdf_max_chars"]) or ""
+    t = websearch(["--fetch", u, "--max", str(CFG["fetch_max_chars"])])
+    body = "\n".join(t.splitlines()[2:]) if t.startswith("# ") else t
+    if len(body) < 500 and "pdf" in t[:300].lower():
+        body = pdf_text(u) or body
+    return body
+
+
 # ---------- frame ----------
 def numbered(path, limit, focus):
     lines = Path(path).read_text(errors="replace").splitlines()
@@ -288,6 +537,8 @@ def frame(target, focus, files, functions_file, n):
 Ответ JSON: {{"brief": "система в 2-3 фразах: что делает и как устроено ядро, ≤500 знаков",
 "functions": [{{"id": "f1", "function": "глагол + что (≤100 знаков)", "question": "как другие делают X? (вопрос для поиска аналогий)",
 "now": "как это сделано сейчас, 1 фраза", "conflict": "что улучшаем и что при этом ухудшается (TRIZ), 1 фраза",
+"query_en": "4-8 English keywords of the mechanism (not system jargon), to search scientific papers",
+"queries_en": ["4-6 запросов на английском: тот же механизм так, как его называют в других областях — биология, медицина, психология, организации, право, инженерия"],
 "places": ["путь:строка — что там" (только реальные строки из текста ниже, полный путь файла)]}}]}}
 
 {ctx}"""
@@ -329,18 +580,20 @@ def sources(fr):
 {fl}
 На каждую функцию {CFG['gen_per_function']} разных источников, смешай виды: book (с главой), paper, nature (природная система), practice (профессия, ремесло, ритуал), system (другая область техники).
 Дальние аналогии ценнее близких. Добавь 1-2 источника, которые ставят под сомнение нынешний подход (against: true).
+Плюс на каждую функцию {CFG['creative_per_function']} творческих источника (creative: true, kind: fiction|myth|game|sport|art|craft): художественная литература, мифы,
+игры, спорт, искусство, ремёсла. Нужен реальный работающий механизм (правило игры, приём мастера, устройство), а не сюжет или метафора.
 Только то, что реально существует. Ответ JSON: {{"f1": [{{"title": "...", "author": "...", "kind": "book", "chapter": "глава или раздел",
 "mechanism": "как там делают X, 1-2 фразы, конкретно", "search": "запрос на английском, чтобы найти открытый текст", "url": "только если уверен, иначе пусто", "against": false}}]}}"""
     gen = parse_json(claude(prompt))
     cards = []
     for f in fr["functions"]:
         seen = set()
-        for s in [*(gen.get(f["id"]) or []), *catalog_cards(f)]:
+        for s in [*(gen.get(f["id"]) or []), *catalog_cards(f), *paper_cards(f)]:
             key = re.sub(r"\W", "", re.sub(r"\(.*?\)", "", s.get("title", "")).lower())[:30]  # без скобок (автор, издание)
             if not key or key in seen: continue
             seen.add(key)
-            c = {"fid": f["id"], "origin": "gen", **s}
-            if s.get("author") and s.get("origin") != "catalog" and s["author"] not in c["title"]: c["title"] += f" ({s['author']})"
+            c = {"origin": "gen", **s, "fid": f["id"]}
+            if s.get("author") and c["origin"] == "gen" and s["author"] not in c["title"]: c["title"] += f" ({s['author']})"
             cards.append(c)
     return cards
 
@@ -348,6 +601,20 @@ def sources(fr):
 # ---------- triage ----------
 def src_label(c):
     return f"«{one_line(c['title'], 120)}» ({c.get('kind','')}{', ' + one_line(c['chapter'], 80) if c.get('chapter') else ''}): {one_line(c.get('mechanism'), 300)}"
+
+
+PAPER_ORIGINS = ("openalex", "europepmc", "arxiv", "s2")
+
+
+def decide_many(qs, ctx):
+    """decide пачками: не больше decide_batch вопросов и не больше 0.9·decide_tpm токенов (≈ знаки/2 для кириллицы) в запросе.
+    Запрос больше минутного лимита Free (50k) Gemini не принимает вовсе (20.12: прогон упал на 742 кандидатах)."""
+    out, cur, size, cap = [], [], len(ctx), max(2 * 0.9 * CFG["decide_tpm"], 20000)
+    for q in qs:
+        if cur and (len(cur) >= CFG["decide_batch"] or size + len(q) > cap):
+            out += decide(cur, ctx); cur, size = [], len(ctx)
+        cur.append(q); size += len(q) + 20
+    return out + (decide(cur, ctx) if cur else [])
 
 
 def triage(fr, cards):
@@ -359,19 +626,42 @@ def triage(fr, cards):
             ctl = [{"fid": f["id"], "origin": "control", "control": True, **k} for k in CONTROLS]
             cards += ctl; cs += ctl
         ctx = f"Система: {fr.get('brief','')}\nФункция системы: {f['function']}\nКак сейчас: {f.get('now','')}\nПротиворечие: {f.get('conflict','')}"
+        q_tr = lambda c: f"Источник {src_label(c)}. Есть ли в этом источнике приём, который можно применить в системе из входа, чтобы {one_line(f['function'], 150)}?"
+        if len(cs) > CFG["triage_full_max"]:
+            # широкий верх: 1 вопрос всем, 4 вопроса только лучшим (контрольные и творческие идут дальше всегда)
+            # короткий вопрос (≈60 токенов): 500 кандидатов укладываются в одно окно decide_tpm
+            pre = decide_many([f"«{one_line(c['title'], 90)}»: {one_line(c.get('mechanism'), 160)}. Приём отсюда применим к функции?" for c in cs], ctx)
+            for c, p in zip(cs, pre): c["p_pre"] = p
+            rest = sorted([c for c in cs if not c.get("control") and not c.get("creative")], key=lambda c: -c["p_pre"])
+            full = rest[:CFG["triage_full_max"]]
+            for c in rest[CFG["triage_full_max"]:]: c["pass"], c["keep"] = False, False
+            cs = [c for c in cs if c.get("control") or c.get("creative")] + full
+        else:
+            for c in cs: c["p_pre"] = None
         qs = []
         for c in cs:
             s = src_label(c)
-            qs += [f"Источник {s}. Есть ли в этом источнике приём, который можно применить в системе из входа, чтобы {one_line(f['function'], 150)}?",
+            qs += [q_tr(c),
                    f"Источник {s}. Источник существует и надёжен: известная книга, рецензируемая статья, хорошо изученное явление природы или устоявшаяся практика?",
                    f"Источник {s}. Такой механизм в системе из входа уже есть?",
                    f"Источник {s}. Источник из области, далёкой от программирования и компьютеров (природа, медицина, армия, ремесло, спорт, право, логистика…)?"]
-        ps = decide(qs, ctx)
+        cr = [c for c in cs if c.get("creative")]
+        qs += [f"Источник {src_label(c)}. Описанный механизм реально работает в своей области (это правило, приём или устройство, а не сюжет "
+               f"или метафора) и его можно перенести в систему из входа, чтобы {one_line(f['function'], 150)}?" for c in cr]
+        ps = decide_many(qs, ctx)
         for i, c in enumerate(cs):
             c["p_transfer"], c["p_reliable"], c["p_already"], c["p_far"] = ps[4 * i: 4 * i + 4]
             c["pass"] = c["p_transfer"] >= th["transfer_min"] and c["p_reliable"] >= th["reliable_min"] and c["p_already"] <= th["already_max"]
+        for i, c in enumerate(cr):
+            c["p_real"] = ps[4 * len(cs) + i]
+            c["pass"] = c["pass"] and c["p_real"] >= 0.5
         ok = sorted([c for c in cs if c["pass"]], key=lambda c: -(c["p_transfer"] * (1 - c["p_already"] / 2)))
-        pick = [c for c in ok if c["p_far"] >= 0.5][:min(CFG["far_slots"], CFG["top_per_function"])]
+        # места: творческий (1) ⊂ дальние (far_slots) ⊂ top_per_function
+        pick = [c for c in ok if c.get("creative")][:min(CFG["creative_slots"], CFG["top_per_function"])]
+        papers = [c for c in ok if c.get("origin") in PAPER_ORIGINS and c not in pick]
+        pick += papers[:max(0, min(CFG["paper_slots"], CFG["top_per_function"] - len(pick)))]
+        # 20.12: места дальних считаются отдельно от уже занятых (раньше «far − len(pick)» обнулял их после творческого и статей)
+        pick += [c for c in ok if c["p_far"] >= 0.5 and c not in pick][:max(0, min(CFG["far_slots"], CFG["top_per_function"] - len(pick)))]
         pick += [c for c in ok if c not in pick][:CFG["top_per_function"] - len(pick)]
         top = {id(c) for c in pick}
         for c in cs: c["keep"] = id(c) in top and not c.get("control")
@@ -419,31 +709,131 @@ def pdf_text(url):
 
 
 def locate_card(c, fn):
+    """Цепочка: oa_url/openAccessPdf → arXiv → Unpaywall → книги (Internet Archive, Gutenberg) → «название pdf» → общий поиск.
+    Первый полный текст останавливает цепочку. Пишет text_from (откуда) и text_kind (full / chapter / abstract / none)."""
+    secs, tried, c["text_from"], c["text_kind"] = [], [], "", "none"
+    if c.get("kind") == "book":
+        try: pick_chapter(c, fn)
+        except Exception as e: ST.add(api_errors=1); c["toc_error"] = str(e)[:200]
+    links, seen = _full_links(c), set()
+    while True:
+        try: via, u = next(links)  # лениво: следующий API зовём, только если текста ещё нет
+        except StopIteration: break
+        except Exception as e:  # падение любого API не роняет прогон
+            ST.add(api_errors=1); tried.append(["error", str(e)[:200], 0]); break
+        if u in seen: continue
+        seen.add(u)
+        body = read_url(u)
+        tried.append([via, u, len(body)])
+        if len(body) >= CFG["full_min_chars"] and (via not in ("title-pdf", "unpaywall") or title_in(body, c["title"])):
+            c["text_from"], c["text_kind"], c["text_url"] = via, "full", u
+            secs = [(u, ch) for ch in chunks(body) if len(ch) > 200]
+            break
+    c["fetched_chars"] = sum(t[2] for t in tried if t[1] == c.get("text_url"))
+    if not secs:
+        _web_sections(c, fn, secs)
+        c["fetched_chars"] = c.get("fetched_chars", 0) + c.pop("_web_chars", 0)
+        if secs: c["text_from"], c["text_kind"] = "web", c.get("_web_kind", "chapter")
+    if c.get("abstract"):  # аннотация всегда кандидат в разделы: дешёвая и точная
+        secs.append(("abstract:" + (c.get("doi") or c["title"][:60]), c["abstract"]))
+    c["tried"] = tried
+    _pick_sections(c, fn, secs)
+    if c["text_kind"] == "full" and not c["excerpts"] and c["text_from"] != "web":
+        # в полном тексте decide механизма не нашёл (длинная книга, другой язык): как до 20.12, общий поиск
+        secs = []
+        _web_sections(c, fn, secs)
+        c["fetched_chars"] += c.pop("_web_chars", 0)
+        if secs:
+            c["text_from"], c["text_kind"] = "web", c.pop("_web_kind", "chapter")
+            _pick_sections(c, fn, secs)
+    return c
+
+
+def _full_links(c):
+    yield from chain_links(c)
+    t = re.sub(r"\(.*?\)", "", c["title"]).strip()
+    au = re.search(r"\(([^)]*)\)", c["title"])
+    try:
+        res = json.loads(websearch(["--json", "-n", "4", f'"{t}" {au.group(1) if au else ""} pdf'.strip()]))
+    except ValueError:
+        res = []
+    for blk in res:
+        for r in blk.get("results", []):
+            if r.get("url") and re.search(r"\.pdf($|\?)", r["url"], re.I) and legal(r["url"]) \
+                    and "archive.org/" not in r["url"] \
+                    and (c.get("kind") != "book" or author_host(c, r["url"])):
+                # IA: только через Open Library ebook_access=public. Книги: PDF по названию берём лишь с сайта автора —
+                # иначе это чужие выложенные копии (20.12: книга Murch нашлась на сайте киношколы).
+                yield "title-pdf", r["url"]
+
+
+def book_toc(c):
+    """Оглавление книги из Open Library: у работы (works/…json), иначе у первых изданий (books/…json). Список «номер название»."""
+    t = re.sub(r"\(.*?\)", "", c["title"]).strip()
+    d = ajson(q_url("https://openlibrary.org/search.json", title=t, limit=3, fields="key,edition_key,title"))
+    for b in d.get("docs") or []:
+        if not same_title(t, b.get("title")): continue
+        paths = ([b["key"]] if b.get("key") else []) + [f"/books/{e}" for e in (b.get("edition_key") or [])[:CFG["toc_editions"]]]
+        for path in paths:
+            toc = ajson(f"https://openlibrary.org{path}.json").get("table_of_contents") or []
+            out = [one_line(f"{x.get('label', '')} {x.get('title', '')}".strip(), 150) for x in toc if isinstance(x, dict) and x.get("title")]
+            if out: return out[:CFG["toc_max"]]
+        return []
+    return []
+
+
+def pick_chapter(c, fn):
+    """Книга: decide выбирает по оглавлению главу с механизмом до поиска текста; глава идёт в поиск и предотбор разделов."""
+    toc = book_toc(c)
+    if not toc: return
+    c["toc"] = toc
+    ctx = f"Функция системы: {fn['function']}\nКнига: {src_label(c)}\nОглавление:\n" + "\n".join(f"[§{i+1}]\n{x}" for i, x in enumerate(toc))
+    ps = decide([f"Глава §{i+1} скорее всего объясняет механизм, решающий эту функцию?" for i in range(len(toc))], ctx)
+    best = max(range(len(toc)), key=lambda i: ps[i])
+    if ps[best] >= CFG["thresholds"]["section_min"]:
+        # глава из настоящего оглавления важнее догадки Sonnet по памяти; догадку сохраняем рядом
+        c["toc_chapter"], c["chapter_guess"], c["chapter"] = toc[best], c.get("chapter", ""), toc[best]
+
+
+def author_host(c, url):
+    """Домен содержит фамилию автора (латиницей, ≥4 буквы): авторская бесплатная версия, как OSTEP на ostep.org/pages.cs.wisc.edu/~remzi."""
+    host = (urllib.parse.urlsplit(url).netloc + urllib.parse.urlsplit(url).path[:40]).lower()
+    names = re.findall(r"[A-Za-z]{4,}", (c.get("author") or "") + " " + " ".join(re.findall(r"\(([^)]*)\)", c.get("title", ""))))
+    return any(n.lower() in host for n in names)
+
+
+def _web_sections(c, fn, secs):
+    """Общий websearch (как до 20.12): адрес карточки + первые urls_per_source из поиска."""
     urls = [c["url"]] if c.get("url") else []
     q = c.get("search") or c["title"]
+    if c.get("toc_chapter"): q += " " + re.sub(r"^[\dIVX.\s]+", "", c["toc_chapter"])  # глава из оглавления сужает поиск
     try:
         res = json.loads(websearch(["--json", "-n", str(CFG["urls_per_source"] + 2), q]))
         for blk in res:
             for r in blk.get("results", []):
-                if r.get("url") and r["url"] not in urls: urls.append(r["url"])
+                if r.get("url") and r["url"] not in urls and legal(r["url"]): urls.append(r["url"])
     except ValueError:
         pass
     urls = urls[:CFG["urls_per_source"] + (1 if c.get("url") else 0)]
-    secs = []
     fetched = 0
     for u in urls:
         t = websearch(["--fetch", u, "--max", str(CFG["fetch_max_chars"])])
         body = "\n".join(t.splitlines()[2:]) if t.startswith("# ") else t
         if len(body) < 500 and ("pdf" in t[:300].lower() or u.lower().endswith(".pdf")):
             body = pdf_text(u) or body
+            if len(body) >= CFG["full_min_chars"] and title_in(body, c["title"]): c["_web_kind"] = "full"
         fetched += len(body)
         secs += [(u, ch) for ch in chunks(body) if len(ch) > 200]
-    c["urls"], c["fetched_chars"], c["excerpts"], c["kept_chars"] = urls, fetched, [], 0
+    c["urls"], c["_web_chars"] = urls, fetched
+
+
+def _pick_sections(c, fn, secs):
+    c["excerpts"], c["kept_chars"] = [], 0
     if not secs:
         return c
     if len(secs) > CFG["max_chunks"]:  # грубый предотбор по словам функции и механизма
-        fw = words(fn["function"] + " " + c.get("mechanism", "") + " " + c.get("search", ""))
-        secs = sorted(secs, key=lambda s: -len(fw & words(s[1])))[:CFG["max_chunks"]]
+        fw = words(fn["function"] + " " + c.get("mechanism", "") + " " + c.get("search", "") + " " + c.get("toc_chapter", ""))
+        secs = sorted(secs, key=lambda s: (not s[0].startswith("abstract:"), -len(fw & words(s[1]))))[:CFG["max_chunks"]]
     ctx = (f"Функция системы: {fn['function']}\nИсточник: {src_label(c)}\n\n" +
            "\n".join(f"[§{i+1}]\n{s[1]}" for i, s in enumerate(secs)))
     qs = [f"Раздел §{i+1} объясняет, как устроен механизм источника, решающий эту функцию (сам механизм, а не упоминание)?" for i in range(len(secs))]
@@ -453,6 +843,8 @@ def locate_card(c, fn):
         if c["kept_chars"] + len(secs[i][1]) > CFG["max_chars_per_card"]: break
         c["excerpts"].append({"url": secs[i][0], "section": i + 1, "p": p, "text": secs[i][1]})
         c["kept_chars"] += len(secs[i][1])
+    if c["text_kind"] == "none" and any(e["url"].startswith("abstract:") for e in c["excerpts"]):
+        c["text_from"], c["text_kind"] = "abstract", "abstract"
     return c
 
 
@@ -536,6 +928,7 @@ def main():
     ap.add_argument("--files", nargs="*")
     ap.add_argument("--out")
     ap.add_argument("--until", choices=STAGES, default="extract")
+    ap.add_argument("--from", dest="start", choices=STAGES, help="этапы до него читать из --out")
     ap.add_argument("--set", action="append", default=[])
     a = ap.parse_args()
     for kv in a.set: set_cfg(kv)
@@ -559,13 +952,17 @@ def main():
         save("cost.json", d)
         return d
 
-    fr = frame(a.target, a.focus, a.files, a.functions, n); save("frame.json", fr)
+    begin = STAGES.index(a.start) if a.start else 0
+    if begin and not a.out: raise SystemExit("isomorph: --from нужен --out с прошлым прогоном")
+
+    def load(name): return json.loads((out / name).read_text())
+    fr = load("frame.json") if begin > 0 else frame(a.target, a.focus, a.files, a.functions, n); save("frame.json", fr)
     print(f"frame: {len(fr['functions'])} функц.: " + "; ".join(f["function"] for f in fr["functions"]), file=sys.stderr)
     if stop == 0: return finish()
-    cards = sources(fr); save("cards.json", cards)
+    cards = load("cards.json") if begin > 1 else sources(fr); save("cards.json", cards)
     print(f"sources: {len(cards)} карточек", file=sys.stderr)
     if stop == 1: return finish()
-    cards = triage(fr, cards); save("triage.json", cards)
+    cards = load("triage.json") if begin > 2 else triage(fr, cards); save("triage.json", cards)
     print(f"triage: взяты {sum(c['keep'] for c in cards)} из {sum(not c.get('control') for c in cards)}", file=sys.stderr)
     bad = controls_bad(cards)
     if bad is not None:
@@ -573,7 +970,7 @@ def main():
         raise SystemExit(f"isomorph: медиана контрольного пула p_перенос={bad:.2f} > {CFG['thresholds']['control_max']}: "
                          f"фильтр говорит «да» всему, прогон недействителен и остановлен (смотри {out / 'triage.json'})")
     if stop == 2: return finish()
-    loc = locate(fr, cards); save("locate.json", loc)
+    loc = load("locate.json") if begin > 3 else locate(fr, cards); save("locate.json", loc)
     print(f"locate: отрывков {sum(len(c['excerpts']) for c in loc)}", file=sys.stderr)
     if stop == 3: return finish()
     ex = extract(fr, loc)
@@ -591,7 +988,8 @@ def main():
                   f"{c.get('p_reliable',0):.2f} | {c.get('p_already',0):.2f} | {c.get('p_far',0):.2f} | {'контроль' if c.get('control') else '**взят**' if c.get('keep') else ('прошёл' if c.get('pass') else '')} |")
     md += ["", "## Чтение (locate)", ""]
     for c in loc:
-        md.append(f"- {c['fid']} {one_line(c['title'], 70)}: {len(c['excerpts'])} разд., {c['kept_chars']}/{c['fetched_chars']} знаков; "
+        md.append(f"- {c['fid']} {one_line(c['title'], 70)}: {c.get('text_kind', '?')} из {c.get('text_from') or '—'}, "
+                  f"{len(c['excerpts'])} разд., {c['kept_chars']}/{c['fetched_chars']} знаков; "
                   + ", ".join(sorted({e['url'] for e in c['excerpts']})))
     (out / "findings.md").write_text("\n".join(md) + "\n")
     print(out / "findings.md")

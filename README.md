@@ -45,6 +45,12 @@ python3 src/isomorph run path/to/target --focus "what to improve" -n 1
 
 It needs the `claude` CLI. `data/catalog.jsonl` holds 300 starting sources (books, papers, standards, practices, natural systems); the per-chapter details were written from memory and only some are checked, so treat it as a seed list. A cold run on one function of my sub-chat mail system took 2.4 minutes and $0.15 of Claude: the classifier sorted 39 source cards, Claude read 12k characters out of the 103k that were downloaded, and four findings came out (Maildir, Helland's idempotence, I-PASS handoffs, the USPS dead-letter office). Repeat runs come from the cache. Tests: `python3 -m unittest discover -s tests`.
 
+## Where sources come from
+
+Each function starts with several hundred candidates: OpenAlex (papers, including distant fields such as biology, medicine and organizational behavior), Europe PMC, arXiv, Crossref, Open Library and Project Gutenberg for books, a seed catalog of 300 classics, and a list Claude generates per run. On one NVKV run that came to 742 and 646 candidates for its two functions. The classifier sorted 1,404 cards in 19 calls, and Claude read four per function. Of the four slots, one goes to a paper, one to a creative source (fiction, art, sport, crafts) and the rest to distant analogies, so a run is not all computer science.
+
+Full texts come only from legal open copies: open-access links, arXiv, Unpaywall, public-domain books, and authors' own sites. A book PDF found by title is used only when it sits on the author's site.
+
 ## Results on NVKV so far
 
 Six runs on parts of my agent terminal (20 Dec 2026). Each run used several hundred classifier questions and $0.15–0.36 of Claude, and Claude read 9–34 times less text than was downloaded. Of the findings I tested on real logs, four went live and five were refuted:

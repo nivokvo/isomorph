@@ -14,7 +14,9 @@ elif "[[sources]]" in p:
         {"title": "GOOD ALREADY Mailbox", "kind": "practice", "chapter": "", "mechanism": "mailbox", "search": "mailbox", "url": ""},
         {"title": "GOOD Paper A", "kind": "paper", "chapter": "", "mechanism": "idempotent receiver", "search": "paper a", "url": "https://ex.com/a.pdf"},
         {"title": "GOOD Paper B", "kind": "paper", "chapter": "", "mechanism": "dedup ids", "search": "paper b", "url": ""},
-        {"title": "GOOD Nature ants", "kind": "nature", "chapter": "", "mechanism": "FAR pheromone reinforcement", "search": "ants", "url": ""}],
+        {"title": "GOOD Nature ants", "kind": "nature", "chapter": "", "mechanism": "FAR pheromone reinforcement", "search": "ants", "url": ""},
+        *([{"title": "GOOD Go board game: ko rule", "kind": "game", "creative": True, "chapter": "", "mechanism": "REAL ko forbids repeating a position",
+             "search": "ko rule", "url": ""}] if os.environ.get("FAKE_CREATIVE") else [])],
         "f2": [{"title": "GOOD Read receipts", "kind": "practice", "chapter": "", "mechanism": "receipt", "search": "receipt", "url": "https://ex.com/r"}]}
 elif "[[decide]]" in p:
     import re

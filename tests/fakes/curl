@@ -3,4 +3,5 @@
 import json, os, shutil, sys
 a = sys.argv[1:]
 with open(os.environ["FAKE_LOG"], "a") as f: f.write(json.dumps({"tool": "curl", "args": a}) + "\n")
+if "closed" in a[-1]: sys.exit(22)  # закрытый PDF издателя
 shutil.copy(os.environ["FAKE_PDF"], a[a.index("-o") + 1])
