@@ -11,6 +11,12 @@ if "--fetch" in a:
     if "pmc.example" in url: print("S2 paper (repository copy)")
     for i in range(30):
         print(("GOOD mechanism explained here: ack only after the receiver commits. " if i in (7, 21) else f"filler line {i} about unrelated history and trivia. ") * 8)
+elif os.environ.get("FAKE_WS_BASES") and a[-1].startswith("site:"):  # поиск по сайту базы: ответ с адресами этого сайта
+    site = a[-1].split()[0][5:]
+    res = [{"title": f"GOOD {site} result — Site", "url": f"https://{site}/patent/US1A/en" if "patents" in site else f"https://{site}/x/good-1",
+            "snippet": f"GOOD snippet from {site}: FAR receiver confirms by reading back."},
+           {"title": "Off-site", "url": "https://other.example/y", "snippet": "GOOD but not from the site"}]
+    print(json.dumps([{"query": a[-1], "results": res}]))
 else:
     res = [{"title": "A", "url": "https://ex.com/a"}, {"title": "B", "url": "https://ex.com/b"}]
     if os.environ.get("FAKE_WS_SHADOW"):  # теневая библиотека в выдаче: isomorph не должен её читать

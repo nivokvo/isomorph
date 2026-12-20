@@ -357,5 +357,62 @@ class TestFunnel(Base):
         self.assertTrue(json.loads((self.out() / "locate.json").read_text()))
 
 
+class TestBases(Base):
+    """21.12: Wikipedia, NASA LLIS (открытые API), AskNature, патенты, ASRS, NTSB (поиск по сайту) — кандидаты в ту же triage."""
+    def bases_env(self):
+        self.env.update(FAKE_HTTP_BASES="1", FAKE_WS_BASES="1")
+
+    def test_bases_join_sources_with_origin(self):
+        self.bases_env()
+        self.run_cli("run", "почта", "--bases", "--out", str(self.out()), "--until", "sources")
+        cards = json.loads((self.out() / "cards.json").read_text())
+        by = {}
+        for c in cards: by.setdefault(c["origin"], []).append(c)
+        for o in ("wikipedia", "llis", "asknature", "patent", "asrs", "ntsb"):
+            self.assertIn(o, by, f"источник {o} даёт кандидатов")
+        w = by["wikipedia"][0]
+        self.assertIn("immune memory", w["mechanism"], "Wikipedia: вступление статьи = механизм")
+        self.assertIn("GOOD recommendation", by["llis"][0]["mechanism"], "LLIS: рекомендация без HTML")
+        self.assertNotIn("<p>", by["llis"][0]["mechanism"])
+        self.assertTrue(all(c["url"].startswith("https://patents.google.com/patent/") for c in by["patent"]))
+        self.assertFalse(any("other.example" in c.get("url", "") for c in cards), "результаты с чужих сайтов не берём")
+        self.assertEqual(by["asknature"][0]["kind"], "nature")
+
+    def test_base_full_text_goes_to_locate(self):
+        self.bases_env()
+        self.run_cli("run", "почта", "--bases", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+                     "--set", "top_per_function=40", "--set", "full_min_chars=1000")
+        loc = {c["origin"]: c for c in json.loads((self.out() / "locate.json").read_text())}
+        for o in ("wikipedia", "llis"):
+            self.assertEqual((loc[o]["text_from"], loc[o]["text_kind"]), (o, "full"), o)
+            self.assertTrue(loc[o]["excerpts"], f"{o}: механизм найден в полном тексте")
+        self.assertTrue(any("titles=" in h["url"] for h in self.calls("http") if "wikipedia.org" in h["url"]), "полная статья Wikipedia")
+        fetched = [x for w in self.calls("websearch") if "--fetch" in w["args"] for x in w["args"] if x.startswith("http")]
+        self.assertFalse([u for u in fetched if "asknature.org" in u], "AskNature: условия запрещают роботов, страницы не читаем")
+
+    def test_snippet_bases_read_before_triage(self):
+        self.bases_env()
+        self.run_cli("run", "почта", "--bases", "--out", str(self.out()), "--until", "triage", "--set", "triage_full_max=3", "--set", "base_read=1")
+        tr = json.loads((self.out() / "triage.json").read_text())
+        pat = [c for c in tr if c["origin"] == "patent"]
+        self.assertIn("patent abstract", pat[0]["mechanism"], "патент: механизм = abstract + claims со страницы, не сниппет")
+        self.assertIn("reading back", pat[0]["mechanism"])
+        for fid in {c["fid"] for c in pat}:
+            self.assertEqual(len([c for c in pat if c["fid"] == fid and c.get("full_text")]), 1, "дочитан только лучший по p_pre (base_read=1)")
+
+    def test_bases_off_by_default(self):
+        self.bases_env()
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "sources")
+        self.assertFalse({"wikipedia", "llis", "patent"} & {c["origin"] for c in json.loads((self.out() / "cards.json").read_text())})
+
+    def test_bases_failure_does_not_stop_run(self):
+        self.bases_env()
+        self.env.update(FAKE_HTTP_FAIL="wikipedia.org")
+        self.run_cli("run", "почта", "--bases", "--out", str(self.out()), "--until", "locate", "--set", "backoff_s=0.01")
+        cost = json.loads((self.out() / "cost.json").read_text())
+        self.assertGreater(cost["api_errors"], 0)
+        self.assertTrue(json.loads((self.out() / "locate.json").read_text()))
+
+
 if __name__ == "__main__":
     unittest.main()

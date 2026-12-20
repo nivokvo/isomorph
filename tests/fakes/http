@@ -54,6 +54,25 @@ elif "openlibrary.org" in url:
 elif "archive.org/download" in url:
     if os.environ.get("FAKE_HTTP_EMPTY_BOOK"): print("Book of delivery\n" + filler + "\n" + filler)  # полный текст без механизма
     else: print("GOOD Book of delivery\n" + filler + "\n" + body + "\n" + filler)
+elif "wikipedia.org/w/api.php" in url:  # FAKE_HTTP_BASES=1: поиск (вступление) и полный текст статьи
+    on_b = bool(os.environ.get("FAKE_HTTP_BASES"))
+    if "generator=search" in url:
+        pages = {"7": {"pageid": 7, "title": "GOOD Wiki mechanism", "index": 1, "fullurl": "https://en.wikipedia.org/wiki/GOOD_Wiki_mechanism",
+                       "extract": "GOOD wiki intro: FAR immune memory keeps a copy of each antigen."}} if on_b else {}
+        print(json.dumps({"query": {"pages": pages}} if pages else {"batchcomplete": ""}))
+    else:
+        ext = "GOOD Wiki mechanism\n" + filler + "\n" + body + "\n" + filler if on_b else ""
+        print(json.dumps({"query": {"pages": {"7": {"pageid": 7, "title": "GOOD Wiki mechanism", "extract": ext}}}}))
+elif "llis.nasa.gov/llis/lesson/_search" in url:
+    hits = [{"_id": "648", "_source": {"title": "GOOD LLIS lesson: checklist at handover", "lesson_number": "648",
+             "drivingEvent": "<p>Event: a step was lost at shift handover.</p>" + "<p>" + filler + "</p>",
+             "lesson": "<p>GOOD lesson: FAR the next shift re-reads the log aloud.</p>",
+             "recommendation": "<p>GOOD recommendation: read back the handover log line by line.</p>" + "<p>" + body + "</p>"}}] \
+        if os.environ.get("FAKE_HTTP_BASES") else []
+    print(json.dumps({"hits": {"total": len(hits), "hits": hits}}))
+elif "patents.google.com/patent/" in url:  # страница патента: abstract + claims
+    print('<html><section itemprop="abstract"><p>GOOD patent abstract: FAR the receiver repeats each critical item back.</p></section>'
+          '<section itemprop="claims"><div>1. A method comprising reading back.</div></section><section itemprop="description"><p>' + filler + body + '</p></section></html>')
 elif "gutendex.com" in url:
     print(json.dumps({"results": []}))
 else:

@@ -49,6 +49,8 @@ It needs the `claude` CLI. `data/catalog.jsonl` holds 300 starting sources (book
 
 Each function starts with several hundred candidates: OpenAlex (papers, including distant fields such as biology, medicine and organizational behavior), Europe PMC, arXiv, Crossref, Open Library and Project Gutenberg for books, a seed catalog of 300 classics, and a list Claude generates per run. On one NVKV run that came to 742 and 646 candidates for its two functions. The classifier sorted 1,404 cards in 19 calls, and Claude read four per function. Of the four slots, one goes to a paper, one to a creative source (fiction, art, sport, crafts) and the rest to distant analogies, so a run is not all computer science.
 
+Optional knowledge bases (`--bases`, off by default): Wikipedia, NASA Lessons Learned, AskNature, patents, ASRS and NTSB incident reports. On my test target they added 143–195 candidates and zero findings, because general-purpose sources scored higher every time, so they stay off until a run shows they help.
+
 Full texts come only from legal open copies: open-access links, arXiv, Unpaywall, public-domain books, and authors' own sites. A book PDF found by title is used only when it sits on the author's site.
 
 ## Results on NVKV so far
