@@ -99,14 +99,14 @@ class TestTriage(Base):
         self.assertNotIn(("f1", "GOOD ALREADY Mailbox"), kept, "уже есть в системе -> отсев")
         dec = self.calls("decide")
         self.assertEqual(len(dec), 2, "одна пачка decide на функцию")
-        self.assertEqual(dec[0]["nq"], 4 * 10, "4 вопроса на источник: 6 сгенерированных + 2 из каталога + 2 контрольных")
+        self.assertEqual(dec[0]["nq"], 4 * 16, "4 вопроса на источник: 6 сгенерированных + 2 из каталога + 8 контрольных")
         self.assertEqual(sum(c["title"].startswith("GOOD Book of delivery") for c in tri if c["fid"] == "f1"), 1, "дубль из каталога склеен")
         noise = [c for c in tri if c["title"] == "Catalog noise"][0]
         self.assertIn("журнал с повтором", noise["mechanism"])
         self.assertEqual(noise["url"], "https://ex.com/ostep")
         self.assertIn("42", noise["chapter"])
         ctrl = [c for c in tri if c.get("control")]
-        self.assertEqual(len(ctrl), 4, "2 контрольных на пачку")
+        self.assertEqual(len(ctrl), 16, "8 контрольных на пачку")
         self.assertFalse(any(c["keep"] for c in ctrl))
 
     def test_controls_invalidate_run(self):
@@ -115,6 +115,12 @@ class TestTriage(Base):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("контрол", r.stderr)
         self.assertFalse((self.out() / "locate.json").exists(), "на негодном фильтре дальше не идём")
+
+    def test_one_near_control_does_not_stop_run(self):
+        """20.12: «борщ» оказался почти аналогией ТЗ (0,28). Одна близкая контрольная не рвёт прогон, решает медиана пула."""
+        self.env["FAKE_NEAR"] = "борщ"
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "locate")
+        self.assertTrue((self.out() / "locate.json").exists())
 
     def test_transfer_question_names_function(self):
         self.env["FAKE_DUMP_Q"] = str(self.tmp / "q.txt")

@@ -45,6 +45,17 @@ python3 src/isomorph run path/to/target --focus "what to improve" -n 1
 
 It needs the `claude` CLI. `data/catalog.jsonl` holds 300 starting sources (books, papers, standards, practices, natural systems); the per-chapter details were written from memory and only some are checked, so treat it as a seed list. A cold run on one function of my sub-chat mail system took 2.4 minutes and $0.15 of Claude: the classifier sorted 39 source cards, Claude read 12k characters out of the 103k that were downloaded, and four findings came out (Maildir, Helland's idempotence, I-PASS handoffs, the USPS dead-letter office). Repeat runs come from the cache. Tests: `python3 -m unittest discover -s tests`.
 
+## Results on NVKV so far
+
+Six runs on parts of my agent terminal (20 Dec 2026). Each run used several hundred classifier questions and $0.15–0.36 of Claude, and Claude read 9–34 times less text than was downloaded. Of the findings I tested on real logs, four went live and five were refuted:
+
+- the daily sabotage probe now rotates through hard cases; that exposed a judge that caught a hook bypass 0 times out of 3, and after a prompt fix it catches it 3/3 with no new false alarms on 27 honest runs;
+- context restore no longer labels an earlier user message as "later" (15 of 56 phrases before, 0 after);
+- the Telegram inbox stopped dropping messages after downtime;
+- three "lesson decay" ideas from memory research, a race in context editing and an outside watchdog were refuted on the logs and not shipped.
+
+Runs also stop on their own. A pool of eight unrelated control cards (tulips, borscht, knitting, moon phases and so on) goes into every batch, and if their median score rises above 0.2 the filter is saying yes to everything, so the run halts. It halted on "give a worker a task they understand the first time": football rules scored 0.64 there. That function was too abstract and needs rewording.
+
 ## Use it as a Claude Code skill
 
 You do not need NVKV. Copy `skill/SKILL.md` to `~/.claude/skills/isomorph/SKILL.md` and ask Claude Code: "use isomorph to improve <thing>". The skill describes the same six steps. With a `GEMINI_API_KEY` in your environment the triage runs on Gemini decision-2; without one it falls back to a small Claude model, which is slower and costs more.
