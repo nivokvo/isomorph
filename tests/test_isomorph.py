@@ -217,6 +217,7 @@ class TestFunnel(Base):
     """Воронка 20.12: статьи из открытых API идут в triage, locate идёт по цепочке открытых источников."""
     def test_papers_join_triage_with_abstract(self):
         self.env.update(FAKE_HTTP_PAPERS="1", FAKE_DUMP_Q=str(self.tmp / "q.txt"), ISOMORPH_EMAIL="bot@example.org")
+        self.env.update(S2_API_KEY="sk")  # 21.12 f3: S2 только с ключом
         self.run_cli("run", "почта", "--set", "papers.s2=4", "--out", str(self.out()), "--until", "triage")
         tri = json.loads((self.out() / "triage.json").read_text())
         oa = [c for c in tri if c.get("origin") == "openalex" and c["fid"] == "f1"]
@@ -269,8 +270,8 @@ class TestFunnel(Base):
         self.assertTrue(json.loads((self.out() / "locate.json").read_text()))
 
     def test_unpaywall_with_email(self):
-        self.env.update(FAKE_HTTP_PAPERS="1", ISOMORPH_EMAIL="bot@example.org")
-        self.run_cli("run", "почта", "--set", "papers.s2=4", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+        self.env.update(FAKE_HTTP_PAPERS="1", ISOMORPH_EMAIL="bot@example.org", S2_API_KEY="sk")
+        self.run_cli("run", "почта", "--set", "papers.s2=4", "--set", "chain=false", "--set", "snowball_seeds=0", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
                      "--set", "top_per_function=9", "--set", "full_min_chars=1000")
         loc = {c["title"]: c for c in json.loads((self.out() / "locate.json").read_text())}
         s2 = loc["GOOD S2 paper (B. Writer)"]
@@ -279,8 +280,8 @@ class TestFunnel(Base):
                             for h in self.calls("http") if "unpaywall" in h["url"]))
 
     def test_unpaywall_repository_copy_when_publisher_closed(self):
-        self.env.update(FAKE_HTTP_PAPERS="1", ISOMORPH_EMAIL="bot@example.org", FAKE_UNPAYWALL_REPO="1")
-        self.run_cli("run", "почта", "--set", "papers.s2=4", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
+        self.env.update(FAKE_HTTP_PAPERS="1", ISOMORPH_EMAIL="bot@example.org", FAKE_UNPAYWALL_REPO="1", S2_API_KEY="sk")
+        self.run_cli("run", "почта", "--set", "papers.s2=4", "--set", "chain=false", "--set", "snowball_seeds=0", "--out", str(self.out()), "--until", "locate", "--set", "thresholds.already_max=1",
                      "--set", "top_per_function=9", "--set", "full_min_chars=1000")
         s2 = {c["title"]: c for c in json.loads((self.out() / "locate.json").read_text())}["GOOD S2 paper (B. Writer)"]
         self.assertEqual((s2["text_from"], s2["text_kind"], s2["text_url"]), ("unpaywall", "full", "https://pmc.example/articles/PMC1/"))
@@ -327,7 +328,8 @@ class TestFunnel(Base):
 
     def test_wide_triage_prefilter_and_batches(self):
         self.env.update(FAKE_HTTP_PAPERS="1")
-        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage", "--set", "triage_full_max=3", "--set", "decide_batch=7")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage", "--set", "triage_full_max=3", "--set", "decide_batch=7",
+                     "--set", "chain=false", "--set", "snowball_seeds=0")  # вторая волна задаёт свои вопросы
         tri = json.loads((self.out() / "triage.json").read_text())
         nq = [c["nq"] for c in self.calls("decide")]
         self.assertTrue(nq and max(nq) <= 7, f"пачки decide не больше decide_batch: {nq}")
@@ -392,7 +394,8 @@ class TestBases(Base):
 
     def test_snippet_bases_read_before_triage(self):
         self.bases_env()
-        self.run_cli("run", "почта", "--bases", "--out", str(self.out()), "--until", "triage", "--set", "triage_full_max=3", "--set", "base_read=1")
+        self.run_cli("run", "почта", "--bases", "--out", str(self.out()), "--until", "triage", "--set", "triage_full_max=3", "--set", "base_read=1",
+                     "--set", "mech_extract=false")  # здесь проверяем чтение страницы, не выжимку
         tr = json.loads((self.out() / "triage.json").read_text())
         pat = [c for c in tr if c["origin"] == "patent"]
         self.assertIn("patent abstract", pat[0]["mechanism"], "патент: механизм = abstract + claims со страницы, не сниппет")
@@ -412,6 +415,94 @@ class TestBases(Base):
         cost = json.loads((self.out() / "cost.json").read_text())
         self.assertGreater(cost["api_errors"], 0)
         self.assertTrue(json.loads((self.out() / "locate.json").read_text()))
+
+
+class TestFunnelF3(Base):
+    """21.12 f3: NTRS, OSTI, CORE и S2 по ключу, снежный ком по цитатам, запросы на языках профессий, цепочка от находки,
+    механизм из текста баз до triage."""
+    def by_origin(self, name):
+        by = {}
+        for c in json.loads((self.out() / name).read_text()): by.setdefault(c["origin"], []).append(c)
+        return by
+
+    def test_ntrs_osti_reports_join_sources(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "sources")
+        by = self.by_origin("cards.json")
+        self.assertIn("ntrs", by); self.assertIn("osti", by)
+        self.assertEqual(by["ntrs"][0]["oa_url"], "https://ntrs.nasa.gov/api/citations/19940018288/downloads/19940018288.pdf", "NTRS: открытый PDF")
+        self.assertEqual(by["osti"][0]["oa_url"], "https://www.osti.gov/servlets/purl/3377659", "OSTI: полный текст")
+        self.assertIn("read back the log", by["ntrs"][0]["mechanism"])
+
+    def test_core_and_s2_only_with_key(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        for k in ("CORE_API_KEY", "S2_API_KEY"): self.env.pop(k, None)
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "sources")
+        self.assertFalse([h for h in self.calls("http") if "core.ac.uk" in h["url"] or "semanticscholar" in h["url"]], "без ключа CORE и S2 не зовём")
+        self.env.update(CORE_API_KEY="ck1", S2_API_KEY="sk2")
+        self.run_cli("run", "почта", "--out", str(self.out("k")), "--until", "locate", "--set", "thresholds.already_max=1",
+                     "--set", "top_per_function=40", "--set", "full_min_chars=1000")
+        core = [h for h in self.calls("http") if "core.ac.uk" in h["url"]]
+        s2 = [h for h in self.calls("http") if "semanticscholar" in h["url"]]
+        self.assertTrue(core and all("Authorization: Bearer ck1" in h["headers"] for h in core), "CORE: Bearer")
+        self.assertTrue(s2 and all("x-api-key: sk2" in h["headers"] for h in s2), "S2: x-api-key")
+        self.assertFalse([h for h in self.calls("http") if "ck1" in h["url"] or "sk2" in h["url"]], "ключ не в URL (кэш, журналы)")
+        loc = {c["origin"]: c for c in json.loads((self.out("k") / "locate.json").read_text())}
+        self.assertEqual((loc["core"]["text_from"], loc["core"]["text_kind"]), ("core", "full"), "CORE: fullText из API")
+
+    def test_snowball_refs_and_cited_by(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", S2_API_KEY="sk2")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage", "--set", "chain=false")
+        tri = json.loads((self.out() / "triage.json").read_text())
+        sb = {c["title"].split(" (")[0]: c for c in tri if c.get("via") in ("refs", "cited_by")}
+        self.assertEqual(sb["GOOD Snowball ref paper"]["via"], "refs", "OpenAlex referenced_works")
+        self.assertEqual(sb["GOOD Citing paper"]["via"], "cited_by", "OpenAlex filter=cites:")
+        self.assertIn("GOOD S2 citing paper", sb, "S2 citations при ключе")
+        self.assertTrue(all("p_transfer" in c for c in sb.values()), "снежный ком прошёл ту же triage")
+        self.assertTrue(any(c.get("keep") for c in tri), "отбор пересчитан")
+        self.run_cli("run", "почта", "--out", str(self.out("off")), "--until", "triage", "--set", "chain=false", "--set", "snowball_seeds=0")
+        self.assertFalse([c for c in json.loads((self.out("off") / "triage.json").read_text()) if c.get("via") in ("refs", "cited_by")])
+
+    def test_snowball_crossref_when_openalex_has_no_record(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", FAKE_HTTP_FAIL="api.openalex.org/works/")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage", "--set", "chain=false", "--set", "backoff_s=0.01")
+        self.assertTrue([h for h in self.calls("http") if "api.crossref.org/works/10." in h["url"]], "Crossref: список литературы")
+
+    def test_profession_queries_reach_all_sources(self):
+        self.env.update(FAKE_HTTP_PAPERS="1", FAKE_PROF="1")
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "sources")
+        fr = json.loads((self.out() / "frame.json").read_text())
+        self.assertTrue(fr["functions"][0]["queries_prof"])
+        urls = [urllib.parse.unquote_plus(h["url"]) for h in self.calls("http")]
+        for host in ("api.openalex.org", "europepmc", "ntrs.nasa.gov", "osti.gov", "arxiv.org"):
+            self.assertTrue([u for u in urls if host in u and "nurses" in u], f"{host} ищет по словам профессий")
+        cards = json.loads((self.out() / "cards.json").read_text())
+        self.assertEqual(next(c for c in cards if c["title"].startswith("GOOD Nursing"))["via"], "prof")
+        src = [c for c in self.calls("claude")]
+        self.assertTrue(src)
+
+    def test_chain_from_best_finding(self):
+        self.env.update(FAKE_HTTP_PAPERS="1")
+        self.env.update(FAKE_DUMP_P=str(self.tmp / "p.txt"))
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "triage", "--set", "snowball_seeds=0")
+        tri = json.loads((self.out() / "triage.json").read_text())
+        ch = [c for c in tri if c.get("via") == "chain"]
+        self.assertTrue(ch, "цепочка дала карточки")
+        self.assertTrue(all("p_transfer" in c for c in ch), "цепочка прошла ту же triage")
+        n = len(self.calls("claude"))
+        self.run_cli("run", "почта", "--out", str(self.out("off")), "--until", "triage", "--set", "snowball_seeds=0", "--set", "chain=false")
+        self.assertEqual(len(self.calls("claude")), n, "chain=false: без вызова Claude (frame и sources из кэша)")
+
+    def test_base_mechanism_extracted_before_triage(self):
+        self.env.update(FAKE_HTTP_BASES="1", FAKE_WS_BASES="1")
+        self.run_cli("run", "почта", "--bases", "--out", str(self.out()), "--until", "triage", "--set", "chain=false")
+        tri = json.loads((self.out() / "triage.json").read_text())
+        llis = [c for c in tri if c["origin"] == "llis"]
+        self.assertTrue(llis and llis[0]["mechanism"].startswith("GOOD MECH: "), "механизм из текста базы вместо сырого фрагмента")
+        self.assertIn("GOOD recommendation", llis[0]["mechanism_raw"])
+        self.assertFalse([c for c in tri if c["origin"] == "gen" and c.get("mechanism_raw")], "gen не трогаем")
+        mech = [c for c in self.calls("claude") if "--model" in c["args"] and c["args"][c["args"].index("--model") + 1] == "haiku"]
+        self.assertTrue(mech, "дешёвая модель")
 
 
 if __name__ == "__main__":

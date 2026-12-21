@@ -7,6 +7,14 @@ if "[[frame]]" in p:
     r = {"brief": "Система шлёт письма подчатам.", "functions": [
         {"id": "f1", "function": "доставить письмо адресату ровно один раз", "question": "как другие доставляют ровно один раз?", "now": "ящик-файл", "conflict": "надёжность против простоты", "places": ["subchat:383 mail_take"]},
         {"id": "f2", "function": "узнать, что письмо прочитано", "question": "как узнают о прочтении?", "now": "нет", "conflict": "", "places": []}]}
+    if os.environ.get("FAKE_PROF"):
+        r["functions"][0]["queries_prof"] = ["how nurses hand over patients at shift change", "pilots crew briefing"]
+elif "[[chain]]" in p:
+    import re
+    r = {fid: ["FAR chain mechanism in immunology", "chain in logistics"] for fid in re.findall(r"^(f\d+):", p, re.M)}
+elif "[[mechanism]]" in p:
+    import re
+    r = {n: "GOOD MECH: " + t for n, t in re.findall(r"^(\d+)\. «([^»]*)»", p, re.M)}
 elif "[[sources]]" in p:
     r = {"f1": [
         {"title": "GOOD Book of delivery", "kind": "book", "chapter": "ch 3", "mechanism": "ack after commit", "search": "good delivery", "url": ""},

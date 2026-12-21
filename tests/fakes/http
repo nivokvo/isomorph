@@ -2,14 +2,49 @@
 # Фейковый HTTP для открытых API (ISOMORPH_HTTP): argv = URL [-H заголовок]. По умолчанию пустые ответы;
 # FAKE_HTTP_PAPERS=1 — статьи и книги; FAKE_HTTP_FAIL=подстрока URL — ошибка (код 1).
 import json, os, sys, urllib.parse
-url = sys.argv[1]; hdr = sys.argv[3] if len(sys.argv) > 3 else ""
-with open(os.environ["FAKE_LOG"], "a") as f: f.write(json.dumps({"tool": "http", "url": url, "ua": hdr}) + "\n")
+url = sys.argv[1]; hdrs = [sys.argv[i + 1] for i in range(2, len(sys.argv) - 1) if sys.argv[i] == "-H"]; hdr = hdrs[0] if hdrs else ""
+with open(os.environ["FAKE_LOG"], "a") as f: f.write(json.dumps({"tool": "http", "url": url, "ua": hdr, "headers": hdrs}) + "\n")
 if os.environ.get("FAKE_HTTP_FAIL") and os.environ["FAKE_HTTP_FAIL"] in url: sys.exit(1)
 on = bool(os.environ.get("FAKE_HTTP_PAPERS"))
 q = urllib.parse.unquote_plus(url)
 body = "GOOD mechanism explained here: ack only after the receiver commits. " * 3
 filler = "\n".join(f"filler line {i} about unrelated history and trivia. " * 8 for i in range(25))
-if "api.openalex.org" in url:
+def oa_rec(wid, title, far=False, cited=50):
+    return {"id": "https://openalex.org/" + wid, "doi": "https://doi.org/10.1/" + wid.lower(), "title": title, "publication_year": 2001, "cited_by_count": cited,
+            "open_access": {"is_oa": False}, "authorships": [{"author": {"display_name": "S. Nowball"}}], "referenced_works": [],
+            "abstract_inverted_index": {"GOOD": [0], "abstract": [1]} | ({"FAR": [2]} if far else {})}
+path = urllib.parse.urlsplit(url).path
+if "api.openalex.org" in url and path.startswith("/works/"):  # одиночная работа (снежный ком): W-id или doi:
+    wid = path.rsplit("/", 1)[-1]
+    if not on: print("{}")
+    elif wid == "W7": print(json.dumps(oa_rec("W7", "GOOD Snowball ref paper", far=True, cited=700)))
+    else: print(json.dumps(oa_rec("W1", "GOOD OpenAlex mechanism paper") | {"referenced_works": ["https://openalex.org/W7"]}))
+elif "api.openalex.org" in url and "cites:" in q:
+    print(json.dumps({"results": [oa_rec("W8", "GOOD Citing paper", cited=90)] if on else []}))
+elif "api.openalex.org" in url and on and "search=" in url and ("nurses" in q or "chain" in q):
+    print(json.dumps({"results": [oa_rec("W9", "GOOD Nursing handover paper") if "nurses" in q else oa_rec("W10", "GOOD FAR Chain immunology paper", far=True)]}))
+elif "ntrs.nasa.gov/api/citations/search" in url:
+    r = [{"id": "19940018288", "title": "GOOD NTRS report: crew handover", "abstract": "GOOD NTRS abstract: FAR crews read back the log at handover.",
+          "authorAffiliations": [{"meta": {"author": {"name": "N. Asa"}}}], "distributionDate": "1994-05-01T00:00:00",
+          "downloadsAvailable": True, "downloads": [{"links": {"pdf": "/api/citations/19940018288/downloads/19940018288.pdf"}}]}] if on else []
+    print(json.dumps({"stats": {"total": len(r)}, "results": r}))
+elif "osti.gov/api/v1/records" in url:
+    r = [{"osti_id": "3377659", "title": "GOOD OSTI report: plant shift turnover", "description": "GOOD OSTI description: FAR operators use a turnover checklist.",
+          "authors": ["Rivera, Joshua [Lab (US)]"], "publication_date": "2020-01-01T00:00:00Z", "doi": "10.2/osti",
+          "links": [{"rel": "citation", "href": "https://www.osti.gov/biblio/3377659"}, {"rel": "fulltext", "href": "https://www.osti.gov/servlets/purl/3377659"}]}] if on else []
+    print(json.dumps(r))
+elif "api.core.ac.uk/v3/search/works" in url:
+    r = [{"id": 5, "title": "GOOD CORE paper", "abstract": "GOOD core abstract: receiver acks after commit.", "authors": [{"name": "K. Core"}],
+          "doi": "10.3/core", "yearPublished": 2015, "downloadUrl": "https://core.ac.uk/download/5.pdf"}] if on else []
+    print(json.dumps({"totalHits": len(r), "results": r}))
+elif "api.core.ac.uk/v3/works/" in url:
+    print(json.dumps({"id": 5, "title": "GOOD CORE paper", "fullText": "GOOD CORE paper\n" + filler + "\n" + body + "\n" + filler}))
+elif "api.semanticscholar.org" in url and ("/citations" in path or "/references" in path):
+    k = "citingPaper" if "/citations" in path else "citedPaper"
+    d = [{k: {"title": "GOOD S2 citing paper", "abstract": "GOOD s2 citing abstract", "citationCount": 40, "year": 2012,
+              "externalIds": {"DOI": "10.1/s2c"}, "authors": [{"name": "C. Iting"}], "openAccessPdf": None}}] if on and k == "citingPaper" else []
+    print(json.dumps({"data": d}))
+elif "api.openalex.org" in url:
     res = []
     if on and "search=" in url and "Book of delivery" not in q and "Paper B" not in q:
         res = [{"id": "W1", "doi": "https://doi.org/10.1/oa", "title": "GOOD OpenAlex mechanism paper", "publication_year": 2001, "cited_by_count": 50,
@@ -33,6 +68,8 @@ elif "arxiv.org/api" in url:
         e = ('<entry><id>http://arxiv.org/abs/2401.00002v1</id><title>GOOD Paper B</title><summary>GOOD summary</summary>'
              '<author><name>C. D</name></author><link href="https://arxiv.org/pdf/2401.00002v1" rel="related" type="application/pdf" title="pdf"/></entry>')
     print(f'<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">{e}</feed>')
+elif "api.crossref.org/works/" in url:  # одна работа: список литературы
+    print(json.dumps({"message": {"title": ["X"], "reference": [{"DOI": "10.9/ref1"}, {"unstructured": "no doi"}]}}))
 elif "api.crossref.org" in url:
     print(json.dumps({"message": {"items": []}}))
 elif "api.unpaywall.org" in url:
