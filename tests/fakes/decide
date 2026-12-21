@@ -21,7 +21,8 @@ for q in qs:
     if os.environ.get("FAKE_NEAR") and os.environ["FAKE_NEAR"].lower() in (q + ctx).lower() and "далёк" not in q and "уже есть" not in q and os.environ["FAKE_NEAR"].lower() in q.lower(): print(f"0.90\t{q}"); continue
     m = re.search(r"§(\d+)", q)
     text = q + (secs.get(m.group(1), "") if m else "")
-    if "реально работает" in q: p = 0.9 if "REAL" in q else 0.1
+    if "одна и та же" in q: a2 = re.findall(r"«([^»]*)»", q); p = 0.9 if len(a2) >= 2 and a2[0] == a2[1] else 0.1
+    elif "реально работает" in q: p = 0.9 if "REAL" in q else 0.1
     elif "далёк" in q: p = 0.9 if "FAR" in q else 0.1
     elif "уже есть" in q: p = 0.9 if "ALREADY" in q else 0.1
     else: p = 0.9 if "GOOD" in text else 0.1

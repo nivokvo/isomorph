@@ -40,6 +40,7 @@ class Base(unittest.TestCase):
         if args and args[0] == "run":  # окно токенов в тестах снято; тест окна задаёт его своим --set (последний выигрывает)
             args = (*args, "--set", "decide_tpm=100000000") if "decide_tpm=10" not in args else args
             args = (*args, "--set", "api_pause_x=0")
+            args = (*args, "--frames", "1") if "--frames" not in args and "test_default" not in self.id() else args  # прежние тесты: одна постановка
         r = subprocess.run([sys.executable, str(CLI), *args], env=self.env, capture_output=True, text=True, timeout=120)
         if ok:
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -503,6 +504,46 @@ class TestFunnelF3(Base):
         self.assertFalse([c for c in tri if c["origin"] == "gen" and c.get("mechanism_raw")], "gen не трогаем")
         mech = [c for c in self.calls("claude") if "--model" in c["args"] and c["args"][c["args"].index("--model") + 1] == "haiku"]
         self.assertTrue(mech, "дешёвая модель")
+
+
+class TestFrames(Base):
+    """21.12 frame-k3: K независимых постановок (линзы), слияние одинаковых функций вопросом decide, согласие линз."""
+    def test_default_three_frames_and_k1_flag(self):
+        self.run_cli("run", "почта", "--out", str(self.out()), "--until", "frame")
+        self.assertEqual(len(self.calls("claude")), 3, "по умолчанию три линзы")
+        self.run_cli("run", "почта сервера", "--frames", "1", "--out", str(self.out("k1")), "--until", "frame")
+        self.assertEqual(len(self.calls("claude")), 4, "--frames 1: один вызов")
+        self.assertEqual(len(json.loads((self.out("k1") / "frame.json").read_text())["functions"]), 2)
+
+    def test_three_lenses_merge_and_agree(self):
+        self.run_cli("run", "почта", "--frames", "3", "--out", str(self.out()), "--until", "frame")
+        self.assertEqual(len(self.calls("claude")), 3, "по вызову на линзу")
+        fr = json.loads((self.out() / "frame.json").read_text())
+        fs = {f["function"]: f for f in fr["functions"]}
+        self.assertEqual(len(fs), 4, "одинаковая функция двух линз слита: 2 + 2 + 1 - 1")
+        self.assertEqual([f["id"] for f in fr["functions"]], ["f1", "f2", "f3", "f4"])
+        one = fs["доставить письмо адресату ровно один раз"]
+        self.assertEqual((sorted(one["lenses"]), one["agree"]), (["snag", "structure"], 2))
+        self.assertEqual(fs["вернуть письма после падения ящика"]["lenses"], ["premortem"])
+        self.assertTrue(any(c["tool"] == "decide" for c in self.calls()), "слияние вопросом decide")
+
+    def test_lens_prompts_and_k1_unchanged(self):
+        self.env["FAKE_DUMP_PROMPT"] = str(self.tmp / "prompts.txt")
+        self.run_cli("run", "почта", "--frames", "1", "--out", str(self.out("k1")), "--until", "frame")
+        k1 = (self.tmp / "prompts.txt").read_text()
+        self.assertNotIn("Линза", k1, "K=1 — прежний промпт, кэш прошлых прогонов годен")
+        self.run_cli("run", "почта", "--frames", "3", "--out", str(self.out()), "--until", "frame")
+        ps = (self.tmp / "prompts.txt").read_text()
+        self.assertIn("провалилась", ps)
+        self.assertIn("ролями", ps, "новые линзы: функция ролями и отношениями")
+
+    def test_three_lenses_full_run(self):
+        self.env["FAKE_DUMP_PROMPT"] = str(self.tmp / "prompts.txt")
+        self.run_cli("run", "почта", "--frames", "3", "--out", str(self.out()))
+        src = (self.tmp / "prompts.txt").read_text().split("[[sources]]", 1)[1]
+        self.assertIn("f4: вернуть письма после падения ящика", src, "sources ищет по всем слитым функциям")
+        md = (self.out() / "findings.md").read_text()
+        self.assertIn("Линзы: premortem", md)
 
 
 if __name__ == "__main__":

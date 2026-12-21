@@ -4,6 +4,7 @@
   isomorph run ЦЕЛЬ [--focus 'что улучшать'] [-n 3] [--functions файл] [--files f1 f2] [--out DIR] [--until этап] [--set ключ=знач]
 ЦЕЛЬ — путь (файл/папка системы) или описание словами. Этапы: frame, sources, triage, locate, extract.
   frame    Sonnet 1 вызов: функции системы без жаргона («что должно происходить»), вопрос «как это делают другие», противоречие (TRIZ), места в коде.
+           --frames K (по умолчанию 3): K независимых постановок-линз (загвоздки, структура, premortem), одинаковые функции слиты decide; 1 = одна.
   sources  каталог data/catalog.jsonl + Sonnet 1 вызов: широкий список источников (книги/главы, статьи, природа, практики, другие системы, «против»).
   triage   decide (Gemini decision-2) пачкой на функцию: переносим? надёжен? уже есть? Пороги в конфиге, пишутся в out/config.json до прогона.
   locate   для отобранных: websearch → открытый текст → разделы §k → decide пачкой выбирает, где ответ. Читаем в разы меньше.
@@ -40,7 +41,9 @@ PAUSE = {"export.arxiv.org": 3.0, "api.semanticscholar.org": 1.1, "openlibrary.o
 DEFAULTS = {
     "claude_model": "sonnet",
     "triage_model": "haiku",        # фильтр, если нет ни ISOMORPH_DECIDE, ни GEMINI_API_KEY
-    "functions": 3,                 # сколько функций выделять в frame
+    "functions": 3,                 # сколько функций выделять в frame (на линзу)
+    "frames": 3,                    # 21.12 frame-k3: независимых постановок (линз): snag, structure, premortem; 1 = прежний frame. См. NOTES «--frames K»
+    "same_min": 0.2,                # слияние линз: p «одна и та же функция». 21.12 ~/bin/ctx: совпадения 0.22–0.40, разные 0.03–0.11 (decide осторожен)
     "gen_per_function": 12,         # сколько источников генерировать на функцию
     "catalog_per_function": 30,     # сколько карточек из каталога на функцию (по совпадению слов)
     "thresholds": {"transfer_min": 0.6, "reliable_min": 0.5, "already_max": 0.6, "section_min": 0.5,
@@ -148,7 +151,7 @@ def cached(kind, key, fn):
     v = fn()
     if v is None: return None  # неудача (сеть, API) не кэшируется
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp%d" % threading.get_ident())
+    tmp = p.with_suffix(".tmp%d.%d" % (os.getpid(), threading.get_ident()))  # 21.12: параллельные прогоны делят кэш, id потока у процессов совпадал
     tmp.write_text(json.dumps(v, ensure_ascii=False))
     tmp.replace(p)
     return v
@@ -784,7 +787,27 @@ def target_context(target, files, focus):
     return "\n\n".join(parts)[:limit]
 
 
-def frame(target, focus, files, functions_file, n):
+LENSES = {  # 21.12 frame-k3: линзы постановки; snag = прежний промпт (K=1 без изменений)
+    "structure": "Линза: структура. Проблемы и загвоздки не ищи. Пройди по частям системы{f} и выдели до {n} главных функций: "
+                 "что каждая часть делает для целого.{roles} Поле conflict оставь пустым.",
+    "premortem": "Линза: premortem. Прошло полгода, система провалилась. Назови до {n} самых вероятных причин провала "
+                 "(ищи по всей системе, фокус не подсказан) и по каждой функцию, которая должна была его предотвратить.{roles} "
+                 "В conflict: причина провала, 1 фраза.",
+}
+ROLES = (" Функцию (поле function) пиши ролями и отношениями, без слов предметной области системы: «A передаёт B состояние, "
+         "B должен восстановить его без потерь при обрыве», «держатель многих дел должен быстро вернуть нужное, не перебирая всё». "
+         "Так она конкретна, но не подсказывает решения.")
+
+
+def frame(target, focus, files, functions_file, n, k=1):
+    """k > 1: k независимых постановок (линзы snag, structure, premortem), одинаковые функции слиты вопросом decide."""
+    if k > 1 and not functions_file:
+        frs = [("snag", frame(target, focus, files, None, n))]
+        for lens in list(LENSES)[:k - 1]:
+            f_ = focus if lens != "premortem" else ""
+            task = LENSES[lens].format(n=n, f=" в рамках фокуса" if f_ else "", roles=ROLES)
+            frs.append((lens, frame_call(target, f_, files, n, task)))
+        return merge_frames(frs)
     if functions_file:
         raw = Path(functions_file).read_text()
         try: fns = parse_json(raw); fns = fns.get("functions", fns) if isinstance(fns, dict) else fns
@@ -794,11 +817,15 @@ def frame(target, focus, files, functions_file, n):
             f.setdefault("id", f"f{i+1}"); f.setdefault("question", f"Как другие области делают: {f['function']}?")
             f.setdefault("now", ""); f.setdefault("conflict", ""); f.setdefault("places", [])
         return {"brief": one_line(focus or target, 600), "functions": fns[:n], "target": target}
+    return frame_call(target, focus, files, n, f"""Выдели до {n} главных функций системы{' в рамках фокуса' if focus else ''}: что должно происходить, обычными словами без жаргона системы,
+так, чтобы вопрос «как это делают природа, люди, другие области?» имел смысл. Важнее те, где система сейчас ломается или дорога.""")
+
+
+def frame_call(target, focus, files, n, task):
     ctx = target_context(target, files, focus)
     prompt = f"""[[frame]] Шаг biologize (Biomimicry Design Spiral) + противоречие TRIZ.
 Система ниже. {('Фокус: ' + focus) if focus else ''}
-Выдели до {n} главных функций системы{' в рамках фокуса' if focus else ''}: что должно происходить, обычными словами без жаргона системы,
-так, чтобы вопрос «как это делают природа, люди, другие области?» имел смысл. Важнее те, где система сейчас ломается или дорога.
+{task}
 Ответ JSON: {{"brief": "система в 2-3 фразах: что делает и как устроено ядро, ≤500 знаков",
 "functions": [{{"id": "f1", "function": "глагол + что (≤100 знаков)", "question": "как другие делают X? (вопрос для поиска аналогий)",
 "now": "как это сделано сейчас, 1 фраза", "conflict": "что улучшаем и что при этом ухудшается (TRIZ), 1 фраза",
@@ -813,6 +840,30 @@ def frame(target, focus, files, functions_file, n):
     fr["functions"] = fr.get("functions", [])[:n]
     fr["target"] = target
     return fr
+
+
+def merge_frames(frs):
+    """Delphi: функции разных линз попарно — «одна и та же?» (decide); слитые держат линзы и согласие (сколько линз назвали)."""
+    fns = [dict(f, lenses=[lens]) for lens, fr in frs for f in fr.get("functions", [])]
+    pairs = [(i, j) for i in range(len(fns)) for j in range(i + 1, len(fns)) if fns[i]["lenses"] != fns[j]["lenses"]]
+    ps = decide_many([f"Функция А «{one_line(fns[i]['function'], 200)}». Функция Б «{one_line(fns[j]['function'], 200)}». "
+                      f"Это одна и та же функция системы (та же работа), только разными словами?" for i, j in pairs],
+                     f"Система: {frs[0][1].get('brief', '')}") if pairs else []
+    root = list(range(len(fns)))
+    def top(i):
+        while root[i] != i: i = root[i]
+        return i
+    for (i, j), p in zip(pairs, ps):
+        if p >= CFG["same_min"]: a, b = sorted((top(i), top(j))); root[b] = a
+    out = []
+    for i, f in enumerate(fns):
+        if top(i) != i:
+            r = fns[top(i)]
+            r["lenses"] += [l for l in f["lenses"] if l not in r["lenses"]]
+            r.setdefault("also", []).append(f"{f['lenses'][0]}: {f['function']}")
+        else: out.append(f)
+    for i, f in enumerate(out): f["id"], f["agree"] = f"f{i+1}", len(f["lenses"])
+    return {"brief": frs[0][1].get("brief", ""), "functions": out, "target": frs[0][1].get("target", ""), "frames": [l for l, _ in frs]}
 
 
 # ---------- sources ----------
@@ -1239,10 +1290,12 @@ def main():
     ap.add_argument("--until", choices=STAGES, default="extract")
     ap.add_argument("--from", dest="start", choices=STAGES, help="этапы до него читать из --out")
     ap.add_argument("--set", action="append", default=[])
+    ap.add_argument("--frames", type=int, help="независимых постановок: 1 прежняя, 3 = snag + structure + premortem")
     ap.add_argument("--bases", action="store_true", help="базы: Wikipedia, NASA LLIS, AskNature, патенты, ASRS, NTSB")
     a = ap.parse_args()
     for kv in a.set: set_cfg(kv)
     if a.bases: CFG["bases"] = True
+    if a.frames: CFG["frames"] = a.frames
     n = a.n or CFG["functions"]
     nkeys = 1
     if BACKEND == "cmd":  # 21.12: у decide может быть несколько ключей Gemini (лимит на проект) — окно токенов растёт во столько же раз
@@ -1273,7 +1326,7 @@ def main():
     if begin and not a.out: raise SystemExit("isomorph: --from нужен --out с прошлым прогоном")
 
     def load(name): return json.loads((out / name).read_text())
-    fr = load("frame.json") if begin > 0 else frame(a.target, a.focus, a.files, a.functions, n); save("frame.json", fr)
+    fr = load("frame.json") if begin > 0 else frame(a.target, a.focus, a.files, a.functions, n, CFG["frames"]); save("frame.json", fr)
     print(f"frame: {len(fr['functions'])} функц.: " + "; ".join(f["function"] for f in fr["functions"]), file=sys.stderr)
     if stop == 0: return finish()
     cards = load("cards.json") if begin > 1 else sources(fr); save("cards.json", cards)
@@ -1298,7 +1351,7 @@ def main():
           f"{d['minutes']} мин; прочитано {d['kept_chars']} из {d['fetched_chars']} знаков (×{d['read_reduction_x']}); из кэша {d['cache_hits']}.", ""]
     for f in fr["functions"]:
         md += [f"## {f['id']}. {f['function']}", f"Вопрос: {f.get('question','')}  ", f"Сейчас: {f.get('now','')}  ",
-               f"Противоречие: {f.get('conflict','')}  ", f"Места: {'; '.join(f.get('places', []))}", "", ex.get(f["id"], ""), ""]
+               f"Противоречие: {f.get('conflict','')}  ", *([f"Линзы: {', '.join(f['lenses'])} (согласие {f['agree']})  "] if f.get("lenses") else []), f"Места: {'; '.join(f.get('places', []))}", "", ex.get(f["id"], ""), ""]
     md += ["## Отбор (decide: переносим / надёжен / уже есть / дальний)", "", "| функция | источник | вид | откуда | p_перенос | p_надёжен | p_уже_есть | p_дальний | итог |", "|---|---|---|---|---|---|---|---|---|"]
     for c in sorted(cards, key=lambda c: (c["fid"], -c.get("p_transfer", 0))):
         md.append(f"| {c['fid']} | {one_line(c['title'], 70).replace('|','/')} | {c.get('kind','')} | {c.get('origin','')} | {c.get('p_transfer',0):.2f} | "
