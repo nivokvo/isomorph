@@ -62,7 +62,9 @@ Six runs on parts of my agent terminal (20 Dec 2026). Each run used several hund
 - the Telegram inbox stopped dropping messages after downtime;
 - three "lesson decay" ideas from memory research, a race in context editing and an outside watchdog were refuted on the logs and not shipped.
 
-Runs also stop on their own. A pool of eight unrelated control cards (tulips, borscht, knitting, moon phases and so on) goes into every batch, and if their median score rises above 0.2 the filter is saying yes to everything, so the run halts. It halted on "give a worker a task they understand the first time": football rules scored 0.64 there. That function was too abstract and needs rewording.
+Each function gets its own batch of unrelated controls. If their median transfer score exceeds 0.2, the report flags that function and skips its findings. Other functions continue. If all functions fail, the run stops. This also applies when resuming from a saved set of sources.
+
+Paper searches run up to eight query variants concurrently. Requests to a given host still run one at a time. Use `--set api_parallel=1` for a serial run.
 
 ## Use it as a Claude Code skill
 

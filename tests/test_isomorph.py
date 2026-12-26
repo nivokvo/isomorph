@@ -121,6 +121,26 @@ class TestTriage(Base):
         self.assertIn("контрол", r.stderr)
         self.assertFalse((self.out() / "locate.json").exists(), "на негодном фильтре дальше не идём")
 
+    def test_bad_control_drops_only_its_function(self):
+        """22.12: одна функция с негодным контролем обрывала прогон из четырёх. Теперь исключается она одна, без чтения и Claude."""
+        self.env["FAKE_YES_FN"] = "узнать, что письмо прочитано"  # f2
+        r = self.run_cli("run", "почта", "--out", str(self.out()))
+        self.assertIn("функция f2 исключена", r.stderr)
+        self.assertEqual({c["fid"] for c in json.loads((self.out() / "locate.json").read_text())}, {"f1"})
+        md = (self.out() / "findings.md").read_text().split("## Отбор")[0]
+        f1, f2 = md.split("## f2.")
+        self.assertIn("### Находка", f1)
+        self.assertIn("Функция исключена", f2)
+        self.assertNotIn("### Находка", f2)
+        fr = json.loads((self.out() / "frame.json").read_text())
+        self.assertTrue(fr["functions"][0].get("queries_chain"))
+        self.assertFalse(fr["functions"][1].get("queries_chain"), "вторая волна на исключённую не тратится")
+        # старый locate.json с исключённой функцией тоже не должен её протащить
+        loc = json.loads((self.out() / "locate.json").read_text())
+        (self.out() / "locate.json").write_text(json.dumps(loc + [{**loc[0], "fid": "f2"}]))
+        self.run_cli("run", "почта", "--out", str(self.out()), "--from", "extract")
+        self.assertNotIn("### Находка", (self.out() / "findings.md").read_text().split("## f2.")[1].split("## Отбор")[0])
+
     def test_one_near_control_does_not_stop_run(self):
         """20.12: «борщ» оказался почти аналогией ТЗ (0,28). Одна близкая контрольная не рвёт прогон, решает медиана пула."""
         self.env["FAKE_NEAR"] = "борщ"

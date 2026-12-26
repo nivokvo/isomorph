@@ -16,6 +16,7 @@
 Открытые API (статьи и книги): OpenAlex, Semantic Scholar, arXiv, Crossref, Unpaywall, Open Library, Internet Archive, Gutendex.
 ISOMORPH_EMAIL — адрес в User-Agent и mailto (вежливый пул API); без него Unpaywall пропускается. OPENALEX_API_KEY — свой дневной бюджет OpenAlex.
   --from ЭТАП  продолжить прогон из --out: этапы до него читаются из сохранённых JSON (например, перечитать locate без Claude)."""
+import collections
 import argparse, copy, ssl, datetime, hashlib, html, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -96,6 +97,7 @@ DEFAULTS = {
     "creative_slots": 1,            # из top_per_function одно место под творческий источник (p_real >= 0.5), если прошёл пороги
     "full_min_chars": 8000,         # текст из открытого источника короче — не полный, идём дальше по цепочке
     "api_timeout_s": 25,
+    "api_parallel": 8,              # формулировок одновременно; к одному хосту всё равно один запрос за раз
     "api_pause_x": 1.0,             # множитель пауз PAUSE между запросами к хосту (тесты: 0)
 }
 
@@ -287,6 +289,7 @@ def websearch(args):
 
 # ---------- открытые API: статьи и книги ----------
 _last, _plock = {}, threading.Lock()
+_hosts = collections.defaultdict(threading.Lock)  # 22.12: на хост один запрос за раз, разные хосты параллельно
 
 
 SSL = ssl.create_default_context()
@@ -309,9 +312,7 @@ def api(url, cap=None):
         hdrs = {"User-Agent": UA, **auth_headers(host)}
         if host in DEAD: ST.add(api_errors=1); return None  # 21.12: хост исчерпал дневной лимит — не ждём его на каждом запросе
         for i in range(3):
-            with _plock:
-                t = max(time.time(), _last.get(host, 0) + PAUSE.get(host, 0.2) * CFG["api_pause_x"]); _last[host] = t
-            time.sleep(max(0, t - time.time()))
+            time.sleep(max(0, _last.get(host, 0) + PAUSE.get(host, 0.2) * CFG["api_pause_x"] - time.time())); _last[host] = time.time()
             ST.add(api_calls=1)
             try:
                 if HTTP:
@@ -330,7 +331,10 @@ def api(url, cap=None):
                 break  # таймаут, DNS, обрыв: источник пропускаем
         ST.add(api_errors=1)
         return None
-    return cached("api", url, call)
+    with _plock: lock = _hosts[urllib.parse.urlsplit(url).hostname]
+    def one():
+        with lock: return call()
+    return cached("api", url, one)
 
 
 def ajson(url):
@@ -404,12 +408,10 @@ def paper_cards(f):
     """Статьи-кандидаты на функцию по нескольким формулировкам механизма: OpenAlex (все области и отдельно дальние),
     Europe PMC (медицина, биология; аннотации, PMC), arXiv, Semantic Scholar (по умолчанию выключен: 429 без ключа)."""
     qs = list(dict.fromkeys(x for x in [f.get("query_en"), *(f.get("queries_en") or [])] if isinstance(x, str) and x.strip()))
-    out = []
-    for q in (qs or [f["function"]])[:CFG["paper_queries"]]:
-        out += _paper_cards_q(f, q)
-    for q in prof_queries(f):  # 21.12 f3: та же функция словами профессий, меньше результатов на формулировку
-        out += [{**c, "via": "prof"} for c in _paper_cards_q(f, q, CFG["prof_results"])]
-    return out
+    qs = (qs or [f["function"]])[:CFG["paper_queries"]]
+    jobs = [(q, None) for q in qs] + [(q, CFG["prof_results"]) for q in prof_queries(f)]  # 21.12 f3: слова профессий, меньше результатов
+    with ThreadPoolExecutor(CFG["api_parallel"]) as ex: res = list(ex.map(lambda j: _paper_cards_q(f, *j), jobs))
+    return [c for cs in res[:len(qs)] for c in cs] + [{**c, "via": "prof"} for cs in res[len(qs):] for c in cs]
 
 
 def prof_queries(f):
@@ -557,6 +559,8 @@ def title_key(t):
 
 def second_wave(fr, cards):
     """Снежный ком и цепочка: новые карточки (без повторов по названию в функции) → та же triage, отбор пересчитан по всем."""
+    bad = controls_bad(cards)  # функции с негодным контролем дальше не идут: второй волны им не надо
+    fr = {**fr, "functions": [f for f in fr["functions"] if f["id"] not in bad]}
     new = (snowball_cards(fr, cards) if CFG["snowball_seeds"] else []) + (chain_cards(fr, cards) if CFG["chain"] else [])
     seen, add = {(c["fid"], title_key(c["title"])) for c in cards}, []
     for c in new:
@@ -1025,14 +1029,15 @@ def triage(fr, cards):
 
 
 def controls_bad(cards):
-    """Медиана «переноса» контрольного пула по худшей функции, если она выше порога (иначе None).
-    Одна близкая контрольная (рецепт ≈ ТЗ) прогон не рвёт; фильтр, говорящий «да» всему, поднимает медиану."""
+    """{id функции: медиана «переноса» её контрольного пула} только для функций выше порога; пусто, если всё в норме.
+    22.12: у каждой функции свой запрос decide и свои контроли, поэтому плохая исключается одна, остальные идут дальше
+    (раньше одна функция с 0,205 обрывала прогон из четырёх на 21-й минуте). Одна близкая контрольная (рецепт ≈ ТЗ) прогон не рвёт; фильтр, говорящий «да» всему, поднимает медиану."""
     import statistics
     by = {}
     for c in cards:
         if c.get("control") and "p_transfer" in c: by.setdefault(c["fid"], []).append(c["p_transfer"])
-    meds = [statistics.median(v) for v in by.values() if v]
-    return max(meds) if meds and max(meds) > CFG["thresholds"]["control_max"] else None
+    meds = {fid: statistics.median(v) for fid, v in by.items()}
+    return {fid: m for fid, m in meds.items() if m > CFG["thresholds"]["control_max"]}
 
 
 # ---------- locate ----------
@@ -1335,12 +1340,14 @@ def main():
     cards = load("triage.json") if begin > 2 else second_wave(fr, triage(fr, cards)); save("triage.json", cards); save("frame.json", fr)
     print(f"triage: взяты {sum(c['keep'] for c in cards)} из {sum(not c.get('control') for c in cards)}", file=sys.stderr)
     bad = controls_bad(cards)
-    if bad is not None:
+    why = {i: f"медиана контрольного пула p_перенос={m:.3f} > {CFG['thresholds']['control_max']}: фильтр говорит «да» всему" for i, m in bad.items()}
+    for i, w in why.items(): print(f"isomorph: функция {i} исключена, {w}. Сформулируй её как механизм, не как цель", file=sys.stderr)
+    if len(bad) == len(fr["functions"]):
         finish()
-        raise SystemExit(f"isomorph: медиана контрольного пула p_перенос={bad:.2f} > {CFG['thresholds']['control_max']}: "
-                         f"фильтр говорит «да» всему, прогон недействителен и остановлен (смотри {out / 'triage.json'})")
+        raise SystemExit(f"isomorph: контроль не прошла ни одна функция, прогон недействителен и остановлен (смотри {out / 'triage.json'})")
     if stop == 2: return finish()
-    loc = load("locate.json") if begin > 3 else locate(fr, cards); save("locate.json", loc)
+    loc = load("locate.json") if begin > 3 else locate(fr, [c for c in cards if c["fid"] not in bad])
+    loc = [c for c in loc if c["fid"] not in bad]; save("locate.json", loc)
     print(f"locate: отрывков {sum(len(c['excerpts']) for c in loc)}", file=sys.stderr)
     if stop == 3: return finish()
     ex = extract(fr, loc)
@@ -1351,11 +1358,12 @@ def main():
           f"{d['minutes']} мин; прочитано {d['kept_chars']} из {d['fetched_chars']} знаков (×{d['read_reduction_x']}); из кэша {d['cache_hits']}.", ""]
     for f in fr["functions"]:
         md += [f"## {f['id']}. {f['function']}", f"Вопрос: {f.get('question','')}  ", f"Сейчас: {f.get('now','')}  ",
-               f"Противоречие: {f.get('conflict','')}  ", *([f"Линзы: {', '.join(f['lenses'])} (согласие {f['agree']})  "] if f.get("lenses") else []), f"Места: {'; '.join(f.get('places', []))}", "", ex.get(f["id"], ""), ""]
+               f"Противоречие: {f.get('conflict','')}  ", *([f"Линзы: {', '.join(f['lenses'])} (согласие {f['agree']})  "] if f.get("lenses") else []), f"Места: {'; '.join(f.get('places', []))}", "",
+               f"_Функция исключена: {why[f['id']]}. Находок нет: отбору по ней верить нельзя._" if f["id"] in bad else ex.get(f["id"], ""), ""]
     md += ["## Отбор (decide: переносим / надёжен / уже есть / дальний)", "", "| функция | источник | вид | откуда | p_перенос | p_надёжен | p_уже_есть | p_дальний | итог |", "|---|---|---|---|---|---|---|---|---|"]
     for c in sorted(cards, key=lambda c: (c["fid"], -c.get("p_transfer", 0))):
         md.append(f"| {c['fid']} | {one_line(c['title'], 70).replace('|','/')} | {c.get('kind','')} | {c.get('origin','')} | {c.get('p_transfer',0):.2f} | "
-                  f"{c.get('p_reliable',0):.2f} | {c.get('p_already',0):.2f} | {c.get('p_far',0):.2f} | {'контроль' if c.get('control') else '**взят**' if c.get('keep') else ('прошёл' if c.get('pass') else '')} |")
+                  f"{c.get('p_reliable',0):.2f} | {c.get('p_already',0):.2f} | {c.get('p_far',0):.2f} | {'контроль' if c.get('control') else 'исключена' if c['fid'] in bad and c.get('keep') else '**взят**' if c.get('keep') else ('прошёл' if c.get('pass') else '')} |")
     md += ["", "## Чтение (locate)", ""]
     for c in loc:
         md.append(f"- {c['fid']} {one_line(c['title'], 70)}: {c.get('text_kind', '?')} из {c.get('text_from') or '—'}, "
